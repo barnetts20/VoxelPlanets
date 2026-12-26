@@ -112,7 +112,7 @@ static TAutoConsoleVariable<float> CVarVoxelOceanCoverToleranceMax(
 static TAutoConsoleVariable<int32> CVarVoxelOceanFarCover(
     TEXT("voxel.Ocean.FarCover"),
     1,
-    TEXT("Stage P1l: 1 (default): where a pixel spans at least voxel.Ocean.FarCoverCells of the land bake's cells (from orbit, most of the disc), sea and land are decided by the bake's ground along the pixel's direction, not by the terrain mesh's depth against the water's (two coarse tessellations of one sphere, which fight at coasts and lowlands from a few radii out). The terrestrial generator only. 0: by the depths, as before."),
+    TEXT("Stage P1l: 1 (default): past voxel.Ocean.FarCoverDistance, sea and land are decided by the bake's ground along the pixel's direction, not by the terrain mesh's depth against the water's (two coarse tessellations of one sphere, which fight at coasts and lowlands from a few radii out). The terrestrial generator only. 0: by the depths, as before."),
     ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<float> CVarVoxelOceanFarCoverTolerance(
@@ -121,10 +121,12 @@ static TAutoConsoleVariable<float> CVarVoxelOceanFarCoverTolerance(
     TEXT("Stage P1l: how far the terrain mesh may stand from the bake's ground and still be taken for it, far off, as a share of the distance (default 0.02: a coarse brick's chord stands up to about a hundredth of its distance off the true ground). Uncapped."),
     ECVF_RenderThreadSafe);
 
-static TAutoConsoleVariable<float> CVarVoxelOceanFarCoverCells(
-    TEXT("voxel.Ocean.FarCoverCells"),
-    0.5f,
-    TEXT("Stage P1l: the pixel's footprint, in land bake cells, from which the bake decides the coverage (all of it from twice that; default 0.5). Higher: the depths decide further out (the bake has no detail layers, so near a coast it can differ from the mesh by a cell's detail)."),
+// Stage P1q: by distance, not by the pixel: what the bake has to beat is the mesh, whose cells are 1/40
+// to 1/20 of their distance, so from 20 to 40 bake cells out the mesh is the coarser of the two.
+static TAutoConsoleVariable<float> CVarVoxelOceanFarCoverDistance(
+    TEXT("voxel.Ocean.FarCoverDistance"),
+    20.0f,
+    TEXT("Stage P1q: the distance from the camera, in land bake cells, from which the bake begins to decide where the sea ends (all of it from twice that; default 20: about 160 to 320 km at Earth's size). Nearer, the terrain mesh decides, whose coast has the detail layers; further, its cells are coarser than the bake's and its coast changed with every change of its detail level."),
     ECVF_RenderThreadSafe);
 
 // Stage W9b2: the coverage's debug views (VoxelOceanSurfacePass.usf, SurfacePS's end).
@@ -963,7 +965,9 @@ void FVoxelOceanSurfacePass::Render_RenderThread(FPostOpaqueRenderParameters& Pa
     P->SurfaceTexWords = Rings.TexWords;
     P->SurfaceLakeFirst = Rings.LakeFirstTriangle;
     Params.Rings->FillLand_RenderThread(GraphBuilder, P->Density);
-    P->SurfaceOrigin = FVector4f((float)Origin.X, (float)Origin.Y, (float)Origin.Z, (float)FMath::Clamp(ViewHeight, -1.0e9, 1.0e9));
+    P->SurfaceOrigin = FVector4f((float)Origin.X, (float)Origin.Y, (float)Origin.Z, (float)ViewHeight);
+    // (Stage P1o: the height unclamped. It was held to 10,000 km, so from about two radii up every
+    // height the pass formed from it was wrong and the far coverage never acted.)
     P->SurfacePlanetRotation = FVector4f((float)PlanetRotation.X, (float)PlanetRotation.Y, (float)PlanetRotation.Z, (float)PlanetRotation.W);
     P->SurfaceRelToClip = FMatrix44f(RelToClip);
     P->SurfaceClipToRel = FMatrix44f(ClipToRel);
@@ -1082,7 +1086,10 @@ void FVoxelOceanSurfacePass::Render_RenderThread(FPostOpaqueRenderParameters& Pa
     // Stage P1l: the far coverage, from the land bake (the terrestrial generator's: LandMode 1), runs the
     // same cover passes, with or without W9a's near truth.
     const bool bFarCover = P->Density.Land.LandMode != 0u && CVarVoxelOceanFarCover.GetValueOnRenderThread() != 0 && bCoverShaders;
-    const bool bCoverPasses = bCover || bFarCover;
+    // Stage P1o: the far sphere's sag: its flat triangles lie under the sea sphere by up to half their
+    // longest side squared over 2 R (some 190 m at Earth's size), and shallow beds stood through them.
+    const bool bSag = CVarVoxelOceanFarCover.GetValueOnRenderThread() != 0 && bCoverShaders && ViewHeight > CoverPushMinHeight;
+    const bool bCoverPasses = bCover || bFarCover || bSag;
     const bool bCoverPush = bCoverPasses && ViewHeight > CoverPushMinHeight;
     {
         const double M11 = View.ViewMatrices.GetProjectionMatrix().M[1][1];
@@ -1091,8 +1098,10 @@ void FVoxelOceanSurfacePass::Render_RenderThread(FPostOpaqueRenderParameters& Pa
         const float TolMax = FMath::Max(CVarVoxelOceanCoverToleranceMax.GetValueOnRenderThread() * 100.0f, TolMin);
         P->SurfaceCover = FVector4f(TolMin, FMath::Max(CVarVoxelOceanCoverTolerance.GetValueOnRenderThread(), 0.0f), TolMax, PixelAngle);
         P->SurfaceCoverFar = FVector4f(FMath::Max(CVarVoxelOceanFarCoverTolerance.GetValueOnRenderThread(), 0.0f),
-            FMath::Max(CVarVoxelOceanFarCoverCells.GetValueOnRenderThread(), 0.01f), 0.0f, 0.0f);
-        P->SurfaceCoverOn = (bCover ? 1u : 0u) | (bCoverPush ? 2u : 0u) | (bFarCover ? 16u : 0u)
+            FMath::Max(CVarVoxelOceanFarCoverDistance.GetValueOnRenderThread(), 0.01f),
+            // (Half as much again as the cell's own, for the cells' stretch over a face.)
+            (float)(1.5 * Rings.FarCellCm * Rings.FarCellCm / (4.0 * FMath::Max(Rings.SeaRadius, 1.0))), 0.0f);
+        P->SurfaceCoverOn = (bCover ? 1u : 0u) | (bCoverPush ? 2u : 0u) | (bFarCover ? 16u : 0u) | (bSag ? 32u : 0u)
             | ((uint32)FMath::Clamp(CVarVoxelOceanLevelDiscard.GetValueOnRenderThread(), 0, 2) << 2);
         P->SurfaceViewToSample = FVector3f(ViewOrigin - W.CameraWorld);
         P->SurfaceCoverDebug = (uint32)FMath::Clamp(CVarVoxelOceanDebugCover.GetValueOnRenderThread(), 0, 4);

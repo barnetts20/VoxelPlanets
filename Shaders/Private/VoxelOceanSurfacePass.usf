@@ -23,10 +23,15 @@
 // from the truth's depth there and gives back what is behind where the truth says land (marked too);
 // RestorePS then puts the depth before the ocean back wherever a mark is left (no water drew).
 //
-// Stage P1l (STAGE_P1l_NOTES.md): FROM AFAR, THE LAND BAKE DECIDES. Where a pixel spans half a bake
-// cell or more (from orbit, most of the disc) the truth is the bake's ground along the pixel's
+// Stage P1l (STAGE_P1l_NOTES.md): FROM AFAR, THE LAND BAKE DECIDES. Past the distance where the
+// mesh is coarser than the bake (stage P1q, STAGE_P1q_NOTES.md: some 160 to 320 km) the truth is the bake's ground along the pixel's
 // direction and the tolerance a share of the distance, so coasts and lowlands no longer flicker as
 // two coarse tessellations of the sphere trade places (voxel.Ocean.FarCover).
+//
+// Stage P1o (STAGE_P1o_NOTES.md): THE FAR SEA IS A SPHERE, NOT ITS TRIANGLES. The far sphere's flat
+// cells sag under the sea's level (some 190 m at Earth's size), and a bed shallower than that stood
+// through them in round patches, one a cell. Off the waves' reach a terrain pixel under the sea's
+// level is pushed back past the sag, and the water's depth is measured from the sphere.
 //
 // Parameter names must match FVoxelOceanSurfaceParameters, FVoxelOceanCoverParameters and
 // FVoxelOceanBehindParameters (VoxelOceanSurfacePass.cpp) exactly.
@@ -187,9 +192,10 @@ Texture2DArray<float4> SurfaceClipStatic;
 float3 SurfaceViewToSample;
 float4 SurfaceCover;
 uint SurfaceCoverOn;
-// Stage P1l: the far coverage (SurfaceCoverOn bit 4; voxel.Ocean.FarCover*): x the tolerance's share of
-// the distance from the camera, y the footprint in bake cells from which the bake decides (all of it
-// from twice that).
+// Stage P1l: the far coverage (SurfaceCoverOn bit 4; voxel.Ocean.FarCover*): x how far the mesh may
+// stand from the bake's ground, as a share of the distance from the camera, y the distance in bake
+// cells from which the bake decides (stage P1q; all of it from twice that); stage P1o (bit 5): z the
+// most the far sphere's triangles sag under it (cm); w unused.
 float4 SurfaceCoverFar;
 // Stage W9b2: the coverage's debug view (voxel.Ocean.DebugCover; SurfacePS's end), 0 off.
 uint SurfaceCoverDebug;
@@ -384,18 +390,20 @@ float3 VoxelOceanSurfaceRelOf(float2 UV, float DeviceZ)
 // squares), the sea showed by the terrain mesh's depth against the water's alone: two independent
 // tessellations of one sphere at sea level. From a few radii out a coarse brick's chord stands
 // kilometres off the true ground and both depths hold metres at best, so coasts and lowlands flickered
-// between land and sea as either surface won. Where a pixel's footprint spans at least
-// SurfaceCoverFar.y bake cells (half a cell by default, all of it from twice that) the truth is the
-// bake's own ground along the pixel's direction (smooth: its B-spline, no texels to show, and
-// planet-wide), and the tolerance a share of the distance (SurfaceCoverFar.x, no metres' cap: a
-// coarse brick's error grows with its distance). CoverPS and SurfacePS then decide sea and land from
-// it as W9a does, so a coast is where the bake puts it from any distance, and no depth decides.
-// How much of the truth is the bake's at a footprint (cm): 0 near, 1 from twice the start.
-float VoxelOceanFarCoverWeight(float Footprint)
+// between land and sea as either surface won. Far off the truth is the bake's own ground along the
+// pixel's direction (smooth: its B-spline, no texels to show, and planet-wide), where the mesh is
+// within a share of the distance of it (SurfaceCoverFar.x). CoverPS and SurfacePS then decide sea and
+// land from it, so a coast is where the bake puts it from any distance, and no depth decides.
+// Stage P1q: BY DISTANCE. The pixel's footprint left the coast to the mesh out to 3,800 km, and the
+// mesh's cells (1/40 to 1/20 of their distance) are coarser than the bake's from about 300: the coast
+// changed with every detail level and blend, islands came and went. SurfaceCoverFar.y is the distance
+// in bake cells from which the bake begins to decide.
+// How much of the truth is the bake's at a distance from the camera (cm): 0 near, 1 from twice the start.
+float VoxelOceanFarCoverWeight(float Distance)
 {
     if ((SurfaceCoverOn & 16u) == 0u || LandMode == 0u) return 0.0f;
     const float Start = max(SurfaceCoverFar.y * LandCellM * 100.0f, 1.0f);
-    return smoothstep(Start, 2.0f * Start, Footprint);
+    return smoothstep(Start, 2.0f * Start, Distance);
 }
 
 // Stage P1l: the bake's ground along a point's direction (cm over the ocean's sea sphere; the point
@@ -405,16 +413,41 @@ float VoxelOceanFarGroundAt(float3 ViewRel)
 {
     const float3 Dir = normalize(VoxelOceanRotateBack(SurfaceRotation, ViewRel + SurfaceViewToSample - SurfaceCenter));
     const float2 R = VoxelDFAdd(PlanetRadius, LandHeightOffset);
-    const FVoxelLandBakeSample Bake = VoxelLandBakeSampleDF(VOXEL_LAND_ARGS
-        VoxelDFMulFloat(R, Dir.x), VoxelDFMulFloat(R, Dir.y), VoxelDFMulFloat(R, Dir.z), false);
-    return VoxelOceanLevelOverSea(Bake.Height);
+    // (Stage P1q: at the sampling warp's point, where the terrain reads it: unwarped, the sea's coast
+    // lay the warp's reach beside the land's.)
+    const FVoxelLandWarp Warp = VoxelLandWarpDF(VOXEL_LAND_ARGS
+        VoxelDFMulFloat(R, Dir.x), VoxelDFMulFloat(R, Dir.y), VoxelDFMulFloat(R, Dir.z));
+    return VoxelOceanLevelOverSea(VoxelLandBakeSampleDF(VOXEL_LAND_ARGS Warp.QX, Warp.QY, Warp.QZ, false).Height);
+}
+
+// Stage P1o: how much the far sphere's rules hold at a distance (cm): 0 where the waves are seen, 1
+// from 25 km.
+float VoxelOceanSagWeight(float Distance)
+{
+    return (SurfaceCoverOn & 32u) != 0u ? smoothstep(1.5e6f, 2.5e6f, Distance) : 0.0f;
+}
+
+// Stage P1q: the ground at a terrain point far off (Rel from the view's camera; Height its mesh's over
+// the sea sphere, Distance, cm), by which sea and land are told apart: the mesh's own near, the bake's
+// at the point's direction from twice the start, blended between. Held 0 (and the mesh's height) where
+// the bake has no say: near, or the point is no ground of this planet's (further from the bake's than
+// SurfaceCoverFar.x of the distance: a ship, a moon). CoverPS and SurfacePS ask it at the same point.
+float VoxelOceanFarGround(float3 Rel, float Height, float Distance, out float Held)
+{
+    Held = VoxelOceanFarCoverWeight(Distance);
+    if (Held <= 0.0f) return Height;
+    const float Bake = VoxelOceanFarGroundAt(Rel);
+    if (abs(Height - Bake) > SurfaceCoverFar.x * Distance)
+    {
+        Held = 0.0f;
+        return Height;
+    }
+    return lerp(Height, Bake, Held);
 }
 
 float VoxelOceanCoverTolerance(float Distance)
 {
-    const float Near = clamp(SurfaceCover.x + SurfaceCover.y * Distance, SurfaceCover.x, max(SurfaceCover.z, SurfaceCover.x));
-    // (Stage P1l: far off, a share of the distance, uncapped.)
-    return max(Near, VoxelOceanFarCoverWeight(Distance * SurfaceCover.w) * SurfaceCoverFar.x * Distance);
+    return clamp(SurfaceCover.x + SurfaceCover.y * Distance, SurfaceCover.x, max(SurfaceCover.z, SurfaceCover.x));
 }
 
 // The truth at a point: the static layer's terrain height (cm over the sea sphere; negative under
@@ -437,7 +470,7 @@ struct FVoxelOceanCoverTruth
 // Stage WM3: a fragment more than this (cm) from its pixel's water level isn't that water's.
 #define VOXEL_OCEAN_SURFACE_LEVEL_MATCH 100.0f
 
-FVoxelOceanCoverTruth VoxelOceanCoverTruthNear(float3 ViewRel, float Footprint)
+FVoxelOceanCoverTruth VoxelOceanCoverTruthAt(float3 ViewRel, float Footprint)
 {
     FVoxelOceanCoverTruth T;
     T.Held = 0.0f;
@@ -473,22 +506,6 @@ FVoxelOceanCoverTruth VoxelOceanCoverTruthNear(float3 ViewRel, float Footprint)
             T.Held = saturate(P.Weight);
     }
     T.LandHeight = -Depth;
-    return T;
-}
-
-// The truth at a point (see VoxelOceanCoverTruthNear): the static layer's ground near, stage P1l's
-// bake ground far (VoxelOceanFarCoverWeight), blended between. The bake's truth is the sea's: its
-// water level 0 (a lake far off is left to the rings' own layer).
-FVoxelOceanCoverTruth VoxelOceanCoverTruthAt(float3 ViewRel, float Footprint)
-{
-    FVoxelOceanCoverTruth T = VoxelOceanCoverTruthNear(ViewRel, Footprint);
-    const float Far = VoxelOceanFarCoverWeight(Footprint);
-    if (Far > 0.0f)
-    {
-        const float FarGround = VoxelOceanFarGroundAt(ViewRel);
-        T.LandHeight = (T.Held > 0.0f) ? lerp(T.LandHeight, FarGround, Far) : FarGround;
-        T.Held = max(T.Held, Far);
-    }
     return T;
 }
 
@@ -565,8 +582,13 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
         }
     }
     const bool bOtherLevel = bSlanted || bOffLake;
+    // Stage P1o: how far this fragment lies under its water's level because its triangle is flat (cm;
+    // none near, where the waves are): the water's depth is measured from the level.
+    const float SagWeight = VoxelOceanSagWeight(length(Rel));
+    const float DrawnHeight = VoxelOceanContactHeightOf(Rel, SurfaceContactUp) + SurfaceOrigin.w;
+    const float Sag = SagWeight * clamp(VertexLevel - DrawnHeight, 0.0f, SurfaceCoverFar.z);
     // (Stage W9b: on a lake, no deeper than its weight allows: dry past the edge GetWaterAt draws.)
-    const float TrueDepth = min(VoxelOceanContactHeightOf(Rel, SurfaceContactUp) + SurfaceOrigin.w - Truth.LandHeight, Truth.LakeCap);
+    const float TrueDepth = min(DrawnHeight + Sag - Truth.LandHeight, Truth.LakeCap);
     // (Stage W3u: the narrower axis too, for the cubic filter: across a grazing view; stage W3y: the
     // longer one's vector, for the anisotropic filter.)
     const float FootprintAcross = min(length(ddx(SamplePoint)), length(ddy(SamplePoint)));
@@ -796,7 +818,7 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
     if (Depth0 > 0.0f && Opaque < 1.0f)
     {
         const float3 P0 = VoxelOceanSurfaceRelOf((float2(Pixel) + 0.5f) / ViewSize, Depth0);
-        float Z = max(dot(Rel - P0, Up), 0.0f);
+        float Z = max(dot(Rel - P0, Up) + Sag, 0.0f);
         int2 BedPixel = Pixel;
         float3 BedPoint = P0;
         const float Offset = min(Z, 5000.0f) * SurfaceShading.y;
@@ -810,7 +832,7 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
                 const float Depth1 = SurfaceBehindDepth.Load(int3(Pixel1, 0));
                 if (Depth1 > 0.0f)
                 {
-                    const float Z1 = dot(Rel - VoxelOceanSurfaceRelOf((float2(Pixel1) + 0.5f) / ViewSize, Depth1), Up);
+                    const float Z1 = dot(Rel - VoxelOceanSurfaceRelOf((float2(Pixel1) + 0.5f) / ViewSize, Depth1), Up) + Sag;
                     if (Z1 > 0.0f)
                     {
                         Z = Z1;
@@ -1137,15 +1159,33 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
         const float Thick = length(Behind0) - Distance;
         // (Stage W6j: narrowing to the waterline's own width as the sea turns opaque.)
         const float Width = max(VOXEL_OCEAN_SURFACE_EDGE_FADE, VOXEL_OCEAN_SURFACE_EDGE_FADE_PER_CM * Distance);
-        const float MeshFade = saturate(Thick / lerp(Width, min(Width, VOXEL_OCEAN_SURFACE_EDGE_FAR), Opaque));
-        EdgeFade = MeshFade;
+        const float FadeWidth = lerp(Width, min(Width, VOXEL_OCEAN_SURFACE_EDGE_FAR), Opaque);
         const float BehindHeight = VoxelOceanContactHeightOf(Behind0, SurfaceContactUp) + SurfaceOrigin.w;
+        // (Stage P1o: the thickness from the sphere, not from the sagging triangle.)
+        const float ThickOver = Thick + Sag / max(MuView, 0.05f);
+        const float MeshFade = saturate(ThickOver / FadeWidth);
+        EdgeFade = MeshFade;
         bPushed = Thick < 0.0f;
         bTerrainEdge = Truth.Held > 0.0f && abs(BehindHeight - Truth.LandHeight) <= CoverTol;
         if (bTerrainEdge)
         {
             EdgeFade = lerp(MeshFade, saturate(TrueDepth / VOXEL_OCEAN_SURFACE_COVER_BAND), Truth.Held);
             bLand = Truth.Held > 0.5f && TrueDepth <= 0.0f;
+        }
+        // Stage P1q: far off, the sea's edge is where the ground is at the sea's level (the bake's,
+        // whatever the mesh's detail): whole on one side, given back as land on the other. (A lake's
+        // water keeps the mesh's edge: the bake's ground is asked about the sea's level.)
+        const float BehindDistance = length(Behind0);
+        if (!bLakeFragment && VoxelOceanSagWeight(BehindDistance) >= 1.0f)
+        {
+            float FarHeld = 0.0f;
+            const float FarGround = VoxelOceanFarGround(Behind0, BehindHeight, BehindDistance, FarHeld);
+            if (FarHeld > 0.0f)
+            {
+                bTerrainEdge = true;
+                bLand = FarGround >= 0.0f;
+                EdgeFade = bLand ? 0.0f : 1.0f;
+            }
         }
     }
     // (White, or with voxel.Debug.LevelColor the rings' level.)
@@ -1250,15 +1290,28 @@ void CoverPS(float4 SvPosition : SV_POSITION, out float4 OutMark : SV_Target0, o
     const float MuDown = -dot(Dir, Up);
     // (Stage W9b2: across the view, as SurfacePS's truth.)
     const float Footprint = Distance * SurfaceCover.w;
+    // Stage P1o, P1q: past the waves' reach, where the ground (VoxelOceanFarGround: the mesh's near, the
+    // bake's far) is under the sea's level, the mesh goes back past the most the water's triangles sag,
+    // a trough's 20 m and the depths' precision, so the water draws. Dry basins too: no water draws
+    // there, and RestorePS puts them back.
+    if (VoxelOceanSagWeight(Distance) >= 1.0f)
+    {
+        float FarHeld = 0.0f;
+        if (VoxelOceanFarGround(P0, Height, Distance, FarHeld) >= 0.0f) discard;
+        const float Drop = Height + SurfaceCoverFar.z + 2000.0f + 1.0e-6f * Distance;
+        if (Drop <= 0.0f) discard;
+        const float4 Under = mul(float4(Dir * (Distance + Drop / max(MuDown, 0.05f)), 1.0f), SurfaceRelToClip);
+        if (Under.w <= 0.0f) discard;
+        OutDepth = min(saturate(Under.z / Under.w), Depth0);
+        OutMark = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        return;
+    }
     // (Stage W9b: about the water's level there, a lake's or the sea's; on a lake, only inside the
     // edge its weight draws.)
     if (abs(Height - VoxelOceanCoverLevelAt(P0, Footprint)) > Tol) discard;
     const FVoxelOceanCoverTruth Truth = VoxelOceanCoverTruthAt(P0, Footprint);
     if (Truth.Held <= 0.5f || Truth.LandHeight >= Truth.Level || Truth.LakeCap <= 0.0f || abs(Height - Truth.LandHeight) > Tol) discard;
-    // (Stage P1l: far off, past the water by the far tolerance: a push of centimetres is lost in a
-    // float at a planet's distance, and the coarse water may sag that far under its own sphere.)
-    const float FarPush = VoxelOceanFarCoverWeight(Footprint) * SurfaceCoverFar.x * Distance;
-    const float Push = (max(Height - Truth.LandHeight, 0.0f) + max(VOXEL_OCEAN_SURFACE_COVER_PUSH, FarPush)) / max(MuDown, 0.05f);
+    const float Push = (max(Height - Truth.LandHeight, 0.0f) + VOXEL_OCEAN_SURFACE_COVER_PUSH) / max(MuDown, 0.05f);
     const float4 Clip = mul(float4(Dir * (Distance + Push), 1.0f), SurfaceRelToClip);
     if (Clip.w <= 0.0f) discard;
     // (Reverse z: farther is smaller; never nearer than the mesh.)

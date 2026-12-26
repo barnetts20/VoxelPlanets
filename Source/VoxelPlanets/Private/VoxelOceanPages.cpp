@@ -1439,6 +1439,7 @@ bool FVoxelOceanRingProvider::PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder
     Out.LakeFirstTriangle = IndexCount / 3;
     Out.Origin = D.RingOrigin;
     Out.SeaRadius = (double)D.RingFrame2.W;
+    Out.FarCellCm = Out.SeaRadius * UE_DOUBLE_PI * 0.5 / FMath::Max(FarCells, 1);
     Out.PlanetToWorld = D.Frame.PlanetToWorld;
     Out.Waves = D.Frame;
     Out.Displacement = D.Displacement.GetReference();

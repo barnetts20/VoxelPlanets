@@ -31,6 +31,8 @@ struct FVoxelOceanRingDrawFrame
     FTransform PlanetToWorld = FTransform::Identity;
     /** The sea sphere's radius (cm). */
     double SeaRadius = 0.0;
+    /** Stage P1o: the far sphere's cell (cm along the sea): its flat triangles sag under the sphere. */
+    double FarCellCm = 0.0;
     /** The waves as the material takes them this frame (from the selection camera; its resource
      *  pointers null), and their textures. */
     FVoxelOceanDisplaceFrame Waves;
