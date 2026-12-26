@@ -1,0 +1,82 @@
+// VoxelLandWaterShape.ush - WM0's draft of the water map's shaping (Design/WaterMap.md sections 2 and 3):
+// the fine coastline at a point near a water body, and the terrain made to cross the body's level
+// exactly there at every detail level. Shared subset (VoxelShaderCompat.h); moves to
+// Shaders/Private for WM2.
+//
+// The inputs: the body's level L (m about sea level), the coast surface s_c there (the land chain
+// without the detail layer at the fixed coastal band-limit F_c) and its slope g, the bake's local
+// relief (m). The coastline is where s_c crosses L: e = s_c - L (plus on land), d = e / max(g,
+// g_min) (m, the horizontal distance to it, first order).
+
+#ifndef VOXEL_LAND_WATER_SHAPE_USH
+#define VOXEL_LAND_WATER_SHAPE_USH
+
+#ifndef VOXEL_FUNC
+#define VOXEL_FUNC
+#endif
+
+// The style's knobs (the harness sets them from the environment; the engine from settings).
+struct FVoxelLandWaterStyleKnobs
+{
+    float BeachK;        // the beach's steepness against the terrain's at the shore (low coasts)
+    float CliffReliefM;  // the bake's relief from which a coast is a cliff (to twice it: all cliff)
+    float CliffSlope;    // the coast surface's slope from which a coast is a cliff (to twice it)
+    float MinSlope;      // the least slope across the shoreline, both sides (m/m)
+    float BandM;         // the shaping band's width on a low coast (m)
+    float CliffBandM;    // on a cliff coast
+    float WaterK;        // the bed's steepness against the terrain's under the water near the shore
+    float ClampM;        // the clamp's reach (m): within it of the shore, h - L keeps e's sign by at
+                         // least MinSlope x min(|d|, ClampM)
+    float GMin;          // the least slope d divides by
+};
+
+struct FVoxelLandWaterStyle
+{
+    float Cliff;
+    float BeachK;
+    float BandM;
+};
+
+VOXEL_FUNC FVoxelLandWaterStyle VoxelLandWaterStyleOf(FVoxelLandWaterStyleKnobs K, float ReliefM, float G)
+{
+    FVoxelLandWaterStyle S;
+    // (The bake's relief alone said "cliff" round every lake in a mountain basin, its shore flat:
+    // the coast's own slope decides, the relief only lowering the slope it takes.)
+    const float Slope = K.CliffSlope * lerp(1.0f, 0.6f, smoothstep(K.CliffReliefM, 2.0f * K.CliffReliefM, ReliefM));
+    S.Cliff = smoothstep(Slope, 2.0f * Slope, G);
+    S.BeachK = lerp(K.BeachK, 1.0f, S.Cliff);
+    S.BandM = lerp(K.BandM, K.CliffBandM, S.Cliff);
+    return S;
+}
+
+/** The signed horizontal distance (m, plus on land) to the coastline from e (m) and the slope g. */
+VOXEL_FUNC float VoxelLandWaterDistance(float E, float G, float GMin)
+{
+    return E / max(G, GMin);
+}
+
+/** The shaped height (m) of a sample whose surface is S (its own detail level, detail included),
+ *  near a body of level L, the coast surface's E and D there (m). */
+VOXEL_FUNC float VoxelLandWaterShape(FVoxelLandWaterStyleKnobs K, FVoxelLandWaterStyle St, float S, float L, float E, float D)
+{
+    const float AD = abs(D);
+    const float A = smoothstep(0.0f, St.BandM, AD);
+    float H;
+    if (E >= 0.0f)
+    {
+        // The beach: as steep as BeachK of the terrain at the shore, at least MinSlope.
+        const float T = L + max(St.BeachK * E, K.MinSlope * AD);
+        H = T + (S - T) * A;
+        H = max(H, L + K.MinSlope * min(AD, K.ClampM));
+    }
+    else
+    {
+        // The shelf: at least MinSlope deep a metre out.
+        const float T = L - max(K.WaterK * -E, K.MinSlope * AD);
+        H = T + (S - T) * A;
+        H = min(H, L - K.MinSlope * min(AD, K.ClampM));
+    }
+    return H;
+}
+
+#endif // VOXEL_LAND_WATER_SHAPE_USH

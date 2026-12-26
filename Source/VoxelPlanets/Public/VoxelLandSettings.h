@@ -19,10 +19,12 @@ enum class EVoxelSurfaceGenerator : uint8
     Terrestrial
 };
 
-/** The caves (Design/EditsAndCaves.md, K1): a network of karst passages, chambers, shafts and
- *  dolines under the karst (the land whose province is in the top KarstCoverage), and sea caves
- *  in cliff coasts, carved into the terrestrial surface from the seed and the bake (nothing is
- *  stored). Changing them rebuilds the density, not the bake. */
+/** The caves (Design/EditsAndCaves.md, "Caves, second design (K2)"): cave systems under the karst
+ *  (the land whose province is in the top KarstCoverage, with some relief): stacked levels of maze
+ *  passages (tubes, crawls, canyons) near the water table, three tiers of caverns, entrances
+ *  (ramps, sinkholes, mouths in valley walls), and sea caves in cliff coasts, carved into the
+ *  terrestrial surface from the seed and the cave bake (nothing is stored). Changing them rebuilds
+ *  the density, not the bake. */
 USTRUCT(BlueprintType)
 struct VOXELPLANETS_API FVoxelCaveSettings
 {
@@ -32,107 +34,212 @@ struct VOXELPLANETS_API FVoxelCaveSettings
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves")
     bool bEnabled = true;
 
-    /** The cave lattice's cell (m): one node a cell on each level, the passages joining
-     *  neighbours. Rounded to a whole fraction of the bake cell (at least six a cell). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "32.0", UIMin = "96", UIMax = "512"))
-    double CellSize = 192.0;
+    // --- Where: the cave map ---
 
-    /** The cave levels, stacked from the water table up (the lowest has round tubes with sediment
-     *  floors, the ones above keyholes: a tube over a canyon). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "1", ClampMax = "4"))
+    /** The cave lattice's cell (m): every noise and placement lattice is a whole number of these.
+     *  Rounded to a whole fraction of the bake cell (at least six a cell). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Map", meta = (ClampMin = "8.0", UIMin = "32", UIMax = "256"))
+    double CaveCell = 64.0;
+
+    /** The share of the land that is karst, by the bake's province (as StrataCoverage): the caves
+     *  are there. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Map", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double KarstCoverage = 0.25;
+
+    /** The local relief (m) where caves start, and where they are at full coverage: flat karst
+     *  has none (no head for water to dissolve passages). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Map", meta = (ClampMin = "0.0", UIMax = "500.0"))
+    double ReliefMin = 40.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Map", meta = (ClampMin = "1.0", UIMax = "1000.0"))
+    double ReliefFull = 160.0;
+
+    /** The cave systems' size (m): a regional mask splits the karst into discrete systems with rock
+     *  between them. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Map", meta = (ClampMin = "200.0", UIMax = "10000.0"))
+    double SystemSize = 3000.0;
+
+    /** The share of the karst inside a cave system. Above about 0.5 the systems join into one maze. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Map", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double SystemShare = 0.5;
+
+    // --- Levels ---
+
+    /** The most cave levels, stacked from the water table up (one more per ReliefPerLevel of
+     *  relief, up to this). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Levels", meta = (ClampMin = "1", ClampMax = "4"))
     int32 Levels = 3;
 
     /** The height between levels (m). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "5.0", UIMax = "150.0"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Levels", meta = (ClampMin = "5.0", UIMax = "150.0"))
     double LevelSpacing = 40.0;
 
+    /** The relief (m) a level more needs. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Levels", meta = (ClampMin = "10.0", UIMax = "2000.0"))
+    double ReliefPerLevel = 350.0;
+
     /** The water table, the lowest level: the local base level (the valley floors, the sea) plus
-     *  this share of the height above it. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+     *  this share of the land's height above it... */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Levels", meta = (ClampMin = "0.0", ClampMax = "1.0"))
     double WaterTableShare = 0.2;
 
-    /** The share of the land that is karst, by the bake's province (as StrataCoverage): the
-     *  passages, chambers, shafts and dolines are there. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-    double KarstCoverage = 0.25;
+    /** ...but at most this far under the land (m), so high plateaus keep their caves within reach. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Levels", meta = (ClampMin = "20.0", UIMax = "500.0"))
+    double BandDepth = 140.0;
 
-    /** The passages' median radius (m; log-normal about it). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.5", UIMax = "10.0"))
-    double PassageRadius = 3.0;
+    /** The levels' wander up and down along the passages (m; up to three times this in some
+     *  regions, a quarter in others). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Levels", meta = (ClampMin = "0.0", UIMax = "30.0"))
+    double Wander = 7.0;
 
-    /** The largest passage radius (m). Every cave closes at footprints above the largest radius
-     *  of any kind, so larger caves are meshed at coarser levels too. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "1.0", UIMax = "60.0"))
-    double PassageRadiusMax = 24.0;
+    /** The beds' broad tilt (m over about 4 km). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Levels", meta = (ClampMin = "0.0", UIMax = "60.0"))
+    double Tilt = 18.0;
 
-    /** How much wider the trunks under the main drainage are (their radius times 1 + this). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "5.0"))
-    double TrunkGain = 1.5;
+    // --- Passages ---
 
-    /** The share of nodes with a chamber (twice it on trunks). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-    double ChamberShare = 0.05;
+    /** The passage network's wavelength (m): the spacing of the maze's corridors. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "64.0", UIMax = "1000.0"))
+    double PassageWavelength = 320.0;
 
-    /** The chambers' median horizontal radius (m; half as tall, from half to one and a half of it). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "2.0", UIMax = "80.0"))
-    double ChamberRadius = 22.0;
+    /** The passages' typical half-width (m; 9 m across at the default), varied log-normally along
+     *  them by WidthSpread, at most 2.4 times... */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "0.5", UIMax = "12.0"))
+    double PassageHalfWidth = 4.5;
 
-    /** The share of nodes with a shaft up to the level above. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-    double ShaftShare = 0.12;
+    /** ...and at least this (m), so the finest level (1 m cells) resolves every passage: a crawl's
+     *  half-height is at least 0.8 of it, a canyon slot's half-width 0.6. Every size closes by the
+     *  two-cell rule at coarser levels (near the camera only, by design). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "0.5", UIMax = "6.0"))
+    double MinimumHalfWidth = 2.5;
 
-    /** The share of nodes whose passages and chambers may break the surface (the entrances in
-     *  valley walls and slopes; the others close below CoverDepth). 0.004 gives about 13 per
-     *  1,000 km^2 of karst. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", ClampMax = "0.2"))
-    double MouthShare = 0.004;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "0.0", ClampMax = "1.5"))
+    double WidthSpread = 0.45;
 
-    /** The share of the top level's nodes with a doline: a shaft to the surface widening into a
-     *  bowl. 0.0008 gives about 12 per 1,000 km^2 of karst. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", ClampMax = "0.05"))
-    double DolineShare = 0.0008;
+    /** How much wider the trunks under the main drainage are (times 1 + this). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "0.0", UIMax = "3.0"))
+    double TrunkWidening = 1.0;
 
-    /** The share of the sea caves' lattice nodes (768 m apart at the default cell) with a sea
-     *  cave, where the coast has relief. 0: none. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-    double SeaCaveShare = 0.35;
+    /** The share of wide, low bedding crawls where the relief is low, and of canyons (a vault over a
+     *  deep slot) where it is high; round tubes take the rest. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double CrawlShare = 0.6;
 
-    /** The sea caves' median radius (m; half as tall again). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "1.0", UIMax = "20.0"))
-    double SeaCaveRadius = 6.0;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double CanyonShare = 0.55;
+
+    /** The share of crossings between levels joined by a chimney. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Passages", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double ConnectorShare = 0.45;
+
+    // --- Caverns: small, medium, large ---
+
+    /** The caverns' typical horizontal radius (m; varied by +-30%, a third to six tenths as tall). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "2.0", UIMax = "30.0"))
+    double SmallCavernRadius = 12.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "2.0", UIMax = "80.0"))
+    double MediumCavernRadius = 28.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "2.0", UIMax = "200.0"))
+    double LargeCavernRadius = 80.0;
+
+    /** One candidate cavern per cell of this size (m), present by its chance (and the cave map, and
+     *  only where it lands on a passage under enough rock). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "32.0", UIMax = "4000.0"))
+    double SmallCavernSpacing = 512.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "64.0", UIMax = "16000.0"))
+    double MediumCavernSpacing = 2048.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "128.0", UIMax = "40000.0"))
+    double LargeCavernSpacing = 8192.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double SmallCavernChance = 0.8;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double MediumCavernChance = 0.7;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Caverns", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double LargeCavernChance = 0.5;
+
+    // --- Entrances ---
+
+    /** One candidate entrance per cell of this size (m), present by EntranceChance on the top
+     *  level's passage: a walk-in ramp under thin rock (RampDepth), a collapse sinkhole otherwise. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Entrances", meta = (ClampMin = "128.0", UIMax = "8000.0"))
+    double EntranceSpacing = 1024.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Entrances", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double EntranceChance = 0.9;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Entrances", meta = (ClampMin = "0.0", UIMax = "300.0"))
+    double RampDepth = 70.0;
+
+    /** The sinkholes' typical radius at the surface (m; from 0.6 to 1.4 times). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Entrances", meta = (ClampMin = "2.0", UIMax = "60.0"))
+    double SinkholeRadius = 22.0;
+
+    /** The share of the land in "open" patches, where a passage meeting the surface stays open
+     *  (elsewhere the cover closes it)... */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Entrances", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double OpenPatchShare = 0.15;
+
+    /** ...and that share in valley walls (where a valley cuts into the levels: walk-in mouths along
+     *  its sides). 0: the entrances alone. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Entrances", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double ValleyMouthShare = 0.5;
+
+    // --- Sea caves ---
+
+    /** The chance of a sea cave per SeaCaveSpacing cell on cliff coasts (relief by the sea). 0: none.
+     *  The only caves with water: their floors are below sea level. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Sea caves", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double SeaCaveChance = 0.55;
+
+    /** The sea caves' typical radius (m; from 0.6 to 1.4 times, 1.6 times as tall). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Sea caves", meta = (ClampMin = "1.0", UIMax = "20.0"))
+    double SeaCaveSize = 5.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Sea caves", meta = (ClampMin = "64.0", UIMax = "4000.0"))
+    double SeaCaveSpacing = 512.0;
+
+    // --- Meshing, cover, look ---
 
     /** How deep below the bake (m) caves are meshed at footprints up to DeepFootprint (near the
      *  camera, and inside a cave); ShallowMeshedDepth above it. The density is the same whatever
      *  the camera does: the brick tree tests a brick it splits with the finest footprint, so the
      *  caves near the camera are meshed at any depth within this. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "2000.0"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Meshing", meta = (ClampMin = "0.0", UIMax = "2000.0"))
     double MeshedDepth = 500.0;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "1000.0"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Meshing", meta = (ClampMin = "0.0", UIMax = "1000.0"))
     double ShallowMeshedDepth = 150.0;
 
     /** The footprint (m, the cell size of a level) up to which MeshedDepth holds. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "32.0"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Meshing", meta = (ClampMin = "0.0", UIMax = "32.0"))
     double DeepFootprint = 4.0;
 
-    /** How far below the surface (m) caves are shut, except at entrances (mouths, dolines, sea
-     *  caves). They close toward it at CoverSlope. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "100.0"))
-    double CoverDepth = 24.0;
+    /** How far below the surface (m) passages are shut, except at entrances and open patches. They
+     *  close toward it at CoverSlope. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Look", meta = (ClampMin = "0.0", UIMax = "100.0"))
+    double Cover = 15.0;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.05", ClampMax = "1.0"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Look", meta = (ClampMin = "0.05", ClampMax = "1.0"))
     double CoverSlope = 0.4;
 
-    /** The walls' roughness (m): three octaves of noise from 8 m down. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "3.0"))
-    double WallRoughness = 0.7;
+    /** The walls' roughness: the noise's amplitude as a share of the passage's size (six octaves
+     *  from a cave cell down to 2 m, ridged below 20 m). Finer relief is the material's. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Look", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double Roughness = 0.3;
 
-    /** The bedding ledges' depth (m). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "1.0"))
-    double Bedding = 0.25;
+    /** The bedding ledges' depth (m, every 2.2 m up the walls). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Look", meta = (ClampMin = "0.0", UIMax = "2.0"))
+    double BeddingLedge = 0.45;
 
     /** The blend (m) where the caves meet the land and each other (the smooth maximum's). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves", meta = (ClampMin = "0.0", UIMax = "10.0"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Look", meta = (ClampMin = "0.0", UIMax = "10.0"))
     double Blend = 1.5;
 
     /** Hash of every field, for change detection (FVoxelTerrestrialSettings::GetSettingsHash). */
@@ -719,9 +826,66 @@ struct VOXELPLANETS_API FVoxelTerrestrialSettings
     double FloodplainScale = 1.0;
 
     /** The band (m) about a kept lake's level where its shore is eased into a bench at the
-     *  waterline (twice it each way). 0: no bench. */
+     *  waterline (twice it each way). 0: no bench. Unused while bShapeCoasts is on (the coasts'
+     *  shaping replaces the bench). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Rivers", meta = (ClampMin = "0.0", UIMax = "20.0"))
     double LakeShoreBand = 3.0;
+
+    /** WM2 (Design/WaterMap.md): shape the terrain at the sea's and the kept lakes' shores so it
+     *  crosses the water's level along one coastline at every detail level (the coast surface's,
+     *  CoastBandLimit), with beaches on low coasts, cliffs on steep ones, and shelves under the
+     *  water. Off: the terrain as it was (the lakes with their shore bench, LakeShoreBand). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts")
+    bool bShapeCoasts = true;
+
+    /** The coastline's band-limit (m): the coast surface, whose crossing of the water's level is
+     *  the coastline at every detail level, is the land chain at this footprint. Smaller: finer
+     *  coasts, the same cost. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "2.0", UIMin = "5.0", UIMax = "100.0"))
+    double CoastBandLimit = 20.0;
+
+    /** A beach's steepness against the terrain's at the shore, on low coasts (a cliff coast keeps
+     *  the terrain's: 1). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    double BeachSlopeScale = 0.3;
+
+    /** The least slope (m/m) across a shoreline, on both sides: land rises at least this fast
+     *  from the water, the bed falls at least this fast under it (no films of water over flats,
+     *  no puddles on the beach). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.001", UIMax = "0.05"))
+    double CoastMinSlope = 0.01;
+
+    /** How far from the shoreline (m) the shaping reaches on a low coast; on a cliff coast,
+     *  CliffBand. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "10.0", UIMax = "1000.0"))
+    double BeachBand = 250.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "5.0", UIMax = "200.0"))
+    double CliffBand = 40.0;
+
+    /** The coast's slope (m/m) from which it is a cliff (all cliff at twice it); 60% of it where
+     *  the bake's local relief is twice CliffRelief or more. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.01", UIMax = "1.0"))
+    double CliffSlope = 0.15;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.0", UIMax = "1000.0"))
+    double CliffRelief = 150.0;
+
+    /** The shelf under a kept lake: every height over its cells comes down by this slope (m/m)
+     *  times the depth into them, to LakeShelfDepth (m). The bake fills a lake's basin to its
+     *  spill, so without it the bed lies within a metre of the water. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.0", UIMax = "0.2"))
+    double LakeShelfSlope = 0.03;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.0", UIMax = "50.0"))
+    double LakeShelfDepth = 8.0;
+
+    /** The same for the sea, then the bake's own bathymetry. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.0", UIMax = "0.2"))
+    double SeaShelfSlope = 0.005;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Coasts", meta = (ClampMin = "0.0", UIMax = "50.0"))
+    double SeaShelfDepth = 8.0;
 
     /** The meanders' swing over the default (R3): up to 2.5 channel widths either side, a cycle
      *  every 11 widths, on reaches gentler than 0.6% and inside the floodplain. 0: the channels
@@ -782,7 +946,7 @@ struct VOXELPLANETS_API FVoxelTerrestrialSettings
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Sample", meta = (ClampMin = "16.0", UIMin = "50", UIMax = "2000"))
     double PeakDetailWavelength = 400.0;
 
-    /** The caves (Design/EditsAndCaves.md, K1). */
+    /** The caves (Design/EditsAndCaves.md, K2). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrestrial|Caves")
     FVoxelCaveSettings Caves;
 

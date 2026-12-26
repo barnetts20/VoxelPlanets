@@ -366,8 +366,13 @@ void CoastDepthCS(uint3 GroupId : SV_GroupID, uint3 GroupThreadId : SV_GroupThre
 // The rings' far sphere (stage W2; VoxelOceanRings.usf): one thread per vertex, the terrain's own
 // depth at its lattice point (cm, at the sphere's cell; an inland basin's as land), for its land
 // cull. Sampled once (and again when the terrain's inputs change).
+// Stage WM3: two words a vertex: the depth (the sea layer's, as before), and the lake layer's level
+// (cm over the sea sphere; VOXEL_OCEAN_FAR_NO_LAKE: none): a kept lake's at the vertex, or one's
+// within a far cell and a half where the vertex stands on its bank (its ground over the level: the
+// lake's triangles out to it are flat and under the land, never over the sea or a lower valley).
 StructuredBuffer<int> FarLattice;       // 3 ints a vertex
-RWStructuredBuffer<float> FarLandOut;
+RWStructuredBuffer<float> FarLandOut;   // 2 floats a vertex
+#define VOXEL_OCEAN_FAR_NO_LAKE -3.0e38f   // VoxelOceanRings.usf's VOXEL_OCEAN_RING_FAR_NO_LAKE
 uint FarCount;
 float FarFootprint;                     // cm
 
@@ -381,5 +386,13 @@ void FarDepthCS(uint3 DispatchThreadId : SV_DispatchThreadID)
     const int Z = FarLattice[I * 3u + 2u];
     const FVoxelOceanPointShore Shore = VoxelOceanPointShoreAt(X, Y, Z);
     const float Land = VoxelOceanDepthAt(X, Y, Z, max(FarFootprint, DepthFootprint), false);
-    FarLandOut[I] = Shore.bBasin && Land > 0.0f ? VOXEL_OCEAN_BASIN_DEPTH : Land;
+    FarLandOut[I * 2u] = Shore.bBasin && Land > 0.0f ? VOXEL_OCEAN_BASIN_DEPTH : Land;
+    const float3 Dir = normalize(float3(float(X), float(Y), float(Z)));
+    const float3 Axis = abs(Dir.z) < 0.9f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+    const float3 T1 = normalize(cross(Axis, Dir));
+    const float3 T2 = cross(Dir, T1);
+    const float3 Lake = VoxelOceanLakeNearAt(X, Y, Z, T1, T2, 1.5f * FarFootprint);
+    // (Land: the ground's depth under the sea sphere, so -Land its height over it.)
+    const bool bKeep = Lake.y > 0.75f || (Lake.y > 0.0f && -Land >= Lake.x);
+    FarLandOut[I * 2u + 1u] = bKeep ? Lake.x : VOXEL_OCEAN_FAR_NO_LAKE;
 }

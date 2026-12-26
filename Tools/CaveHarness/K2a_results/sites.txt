@@ -1,0 +1,19 @@
+(Run before the stage's last two fixes, the sinkhole's slope factor and the sea caves' mouths, which only touch those parts.)
+detail layer from the generated set: 4 scales from 20000 m (texel 312.50 m), A mean 0.5158 std 0.1066, bound 3.58; hard 11.45 soft 13.68 texels
+rivers from 200 km^2 (the GPU build, 1 build): 45660 segments, 10021 chains, 962 mouths, 270 lake inlets, 222 outlets; 98398 entries (max 41 a tile, overflow 0)
+planet n512: R 1000 km, N 512, cell 3068 m, lambda0 6136 m, 0 gully octaves, gully reach 0 m, heights -7629..8737 m, lattice finest 102 cm; hills 150 m, 8 octaves; peaks 1.00, spacing 6000 m (texel 93.8 m, set relief 2643 m), relief up to 5782 m
+caves (K2a): cell 63.9 m (48 per bake cell); up to 3 levels 40 m apart from the water table (share 0.20, at most 140 m under the bake), +1 level per 350 m of relief
+  karst above province 0.404 (25% of the land), coverage with relief 40..160 m
+  passages: noise 5 cells (320 m) + octave 0.45, warp 10 cells x 0.45, fine warp 2 cells x 0.12; half-width 3.5 m (spread 0.45, x2.4 max, trunks x2.0); gradient floor 0.50
+  sections: tube aspect 0.80 (floor 0.55), crawl x2.2 wide x0.32 tall (share 0.60), canyon 2.5 deep 0.38 wide (share 0.55 at relief 500..1200 m)
+  altitude: tilt 18 m at 4027 m, wander 7 m at 383 m (x0.25..x3.0 by region at 2493 m), slope cap 1.00
+  connectors 0.45 at 767 m; mouths open over 15% at 1023 m (30% in valley walls cut 20..80 m under the map height); cover 15 m (slope 0.40)
+  caverns: S r 9 m per 511 m cell (0.80), M r 28 m per 2045 m (0.70), L r 80 m per 8181 m (0.50); height x0.35..0.60, warp 0.22
+  entrances: one per 1023 m cell (share 0.90), ramps under 70 m of rock (slope 0.60), sinkholes to r 22 m
+  sea caves: one per 511 m cell (share 0.55) at |h| < 60 m, relief > 150 m: r 5.0 m x1.6 tall, 220 m each way, floor -2.0 m
+  detail 0.30 of the size (6 octaves, gain 0.50), bedding 0.45 m at 2.2 m; blend 1.5 m; closed from 62 m cells
+sites over 5277 km^2 of covered land:
+  caverns small   3502:   663.6 per 1,000 km^2, mean r 9 m, max 12 m
+  caverns medium   211:    40.0 per 1,000 km^2, mean r 26 m, max 36 m
+  caverns large     25:     4.7 per 1,000 km^2, mean r 74 m, max 95 m
+  entrances: 22 ramps (mean rock 36 m), 1237 sinkholes (mean rock 66 m): 238.6 per 1,000 km^2

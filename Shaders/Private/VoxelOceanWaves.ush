@@ -283,6 +283,9 @@ struct FVoxelOceanShore
     FVoxelOceanCoastSample Coast;
     float CoastSeedM;
     float CoastReachM;
+    // Stage W9b: how much of the long bands (x) and of band 2 (y) a lake's water lacks (the wind's
+    // fetch there; the static layer's, VoxelOceanClipShoreOf): 0 the open sea's.
+    float2 Calm;
 };
 
 // V turned by the unit quaternion Q (q v q^-1), and back.
@@ -342,6 +345,7 @@ FVoxelOceanShore VoxelOceanShoreNone()
     S.Coast = VoxelOceanCoastSampleNone();
     S.CoastSeedM = 0.0f;
     S.CoastReachM = 0.0f;
+    S.Calm = float2(0.0f, 0.0f);
     return S;
 }
 
@@ -398,6 +402,7 @@ FVoxelOceanShore VoxelOceanShoreAt(float3 P, float3 Up, FVoxelOceanWaveParams W,
     S.Coast = VoxelOceanCoastSampleNone();
     S.CoastSeedM = CoastLayout.SeedDepthM;
     S.CoastReachM = CoastLayout.ReachM;
+    S.Calm = float2(0.0f, 0.0f);
     // Past the field's reach (and a cell's margin) nothing to read.
     const bool bUsed = Depth < 100.0f * VOXEL_OCEAN_SURF_SEED_FADE * CoastLayout.SeedDepthM && Depth > -100.0f * VOXEL_OCEAN_SURF_LAND
         && W.States.y > 0.0f;
@@ -1102,7 +1107,11 @@ FVoxelOceanFFTPoint VoxelOceanFFTEvaluate(float3 P, float3 Up, float Spacing, fl
     const float3 D = VoxelOceanRotateBack(W.Rotation, P);
     const float3 UpP = VoxelOceanRotateBack(W.Rotation, Up);
     const int N = max(int(W.FFT.y), 1);
-    const FVoxelOceanSeaState Sea = VoxelOceanSeaStateAt(OceanCharts, UpP, N, W.Shape.y);
+    FVoxelOceanSeaState Sea = VoxelOceanSeaStateAt(OceanCharts, UpP, N, W.Shape.y);
+    // Stage W9b: a lake's water: the long bands and band 2 calmed by its fetch (Shore.Calm), the
+    // short chop kept.
+    Sea.Long *= 1.0f - Shore.Calm.x;
+    Sea.Short2 *= 1.0f - Shore.Calm.y;
     // The surf takes part of the long bands' energy near the coast (stage O9i: down to the FFT's
     // floor), before their cap.
     const float4 Sigma = VoxelOceanFFTBandSigma(Sea, OceanCharts, N);

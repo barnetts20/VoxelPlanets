@@ -17,6 +17,25 @@
 // leaves those out for any view from near or under the surface (stage W3f), whichever camera the
 // rings were placed for.
 // Its land is sampled once (VoxelOceanPage.usf, FarDepthCS).
+//
+// STAGE WM3, TWO LAYERS (Design/WaterMap.md "WM3 as built"): with RingLakeLayer (the ocean's own
+// pass) the grid is written twice, RingVertices each:
+// - THE SEA LAYER (the first): every vertex at the sea's level, the land cull and the inland basins'
+//   as before the lakes (W9b): the ocean's own coverage, which the lakes never touch.
+// - THE LAKE LAYER (the second): the same vertex at a kept lake's level where its texel holds one
+//   (the static layer's fifth slice: the land's own lake rule, VoxelOceanLakeAt, the bake's lake
+//   levels per cell as the carve and the debug views' lake colours take them, a lake within the
+//   texel's half-diagonal counting) or, off a lake, where a texel within a ring cell of it does (the
+//   highest such: a triangle crossing a lake's edge is the lake's, flat); every other
+//   vertex draws nothing. No land cull (only the lakes' few triangles draw).
+// No triangle joins two levels in either layer (W9b's and the single layer's slanted triangles,
+// and the culls and discards they needed, are gone). The surface pass leaves out a lake layer's
+// fragment where the lake's weight is under a half (its margin: over the sea, a lower valley) and
+// a triangle between two lakes' levels. The far sphere has both layers too (FarDepthCS: a lake's
+// level at each vertex, a lake within a far cell and a half counting where the vertex stands on its
+// bank). The waves' displacement fades out over the last RingWaveFade of the water's depth under
+// the vertex, to none at the shoreline, so a crest can't climb out over the land.
+// Without RingLakeLayer (the mesh's streams) the sea layer alone.
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/VoxelPlanets/Private/VoxelOceanWaves.ush"
@@ -34,8 +53,9 @@ int RingHalf;
 float RingMorphStart;
 float RingMorphEnd;
 uint RingFarCells;                   // per face edge
-uint RingVertices;                   // all of them
-uint RingTexWords;                   // texture coordinate words a vertex: 12 (the mesh's 6 channels), 6 (the ocean's own pass)
+uint RingVertices;                   // all of them (a layer's)
+uint RingTexWords;                   // texture coordinate words a vertex: 12 (the mesh's 6 channels), 7 (the ocean's own pass)
+uint RingLakeLayer;                  // stage WM3: 1 a lake layer after the sea's (RingVertices more)
 
 // The clipmap's info (VoxelOceanClip.ush) this frame, and per level: (the camera about the square's
 // centre in cells, the cell in cm, the vertex colour), (the hole's centre, the centre on the next
@@ -59,9 +79,15 @@ Texture2DArray RingDisplacement;
 Texture2DArray RingStatic;
 SamplerState RingSampler;            // bilinear, wrapping (the levels are toroidal)
 
-// The far sphere's vertices: unit directions (planet frame), and their land's depth (cm).
+// The far sphere's vertices: unit directions (planet frame), and their land's depth (cm) and (stage
+// WM3) lake layer's level (cm over the sea sphere; VOXEL_OCEAN_RING_FAR_NO_LAKE: none), two floats a
+// vertex (FarDepthCS).
+#define VOXEL_OCEAN_RING_FAR_NO_LAKE -3.0e38f
 StructuredBuffer<float4> FarDirections;
 StructuredBuffer<float> FarLand;
+// Stage WM3: the water's depth (cm) under which the waves' displacement fades to none at the
+// shoreline (voxel.Ocean.ShoreWaveFade; 0: no fade).
+float RingWaveFade;
 
 #define VOXEL_OCEAN_RING_FRAME VoxelOceanClipFrameOf(RingInfo[0], RingInfo[1], RingInfo[2], RingInfo[3])
 #define VOXEL_OCEAN_RING_CLIP_LEVEL(I) VoxelOceanClipLevelOf(RingInfo[VOXEL_OCEAN_CLIP_SHARED_ROWS + VOXEL_OCEAN_CLIP_LEVEL_ROWS * (I)], \
@@ -87,13 +113,32 @@ FVoxelOceanRingLevel VoxelOceanRingLevelOf(uint I)
 }
 
 // The vertex colour: white, or with voxel.Debug.LevelColor (RingFrame0.w 1) a hue per level.
+// (Stage W9b2: RingFrame0.w 2 is voxel.Ocean.DebugRings: VoxelOceanRingDebugColorOf.)
 uint VoxelOceanRingColorOf(int I)
 {
-    if (RingFrame0.w < 0.5f) return 0xffffffffu;
+    if (RingFrame0.w < 0.5f || RingFrame0.w > 1.5f) return 0xffffffffu;
     const float H = frac(float(I) * 0.618034f);
     const float3 C = saturate(abs(frac(H + float3(0.0f, 2.0f / 3.0f, 1.0f / 3.0f)) * 6.0f - 3.0f) - 1.0f);
     const uint3 B = uint3(round(C * 255.0f));
     // FColor's DWORD: B, G, R, A from the low byte.
+    return B.z | (B.y << 8u) | (B.x << 16u) | (0xffu << 24u);
+}
+
+// Stage W9b2, WM3: voxel.Ocean.DebugRings (RingFrame0.w 2): nothing culled by the land, each vertex
+// coloured: green a lake's texel, blue a vertex raised to a neighbouring lake's level (the
+// dilation), red one the land cull would drop (yellow or magenta with the others); grey a sea
+// vertex; white a vertex whose clipmap level isn't valid (no level read).
+bool VoxelOceanRingDebug()
+{
+    return RingFrame0.w > 1.5f;
+}
+
+uint VoxelOceanRingDebugColorOf(bool bValid, bool bLandCull, bool bDilated, bool bLake)
+{
+    float3 C = float3(0.45f, 0.45f, 0.45f);
+    if (!bValid) C = float3(1.0f, 1.0f, 1.0f);
+    else if (bLandCull || bDilated || bLake) C = float3(bLandCull ? 1.0f : 0.0f, bLake ? 1.0f : 0.0f, bDilated ? 1.0f : 0.0f);
+    const uint3 B = uint3(round(saturate(C) * 255.0f));
     return B.z | (B.y << 8u) | (B.x << 16u) | (0xffu << 24u);
 }
 
@@ -112,7 +157,12 @@ void VoxelOceanRingWriteNothing(uint V)
     RingPositions[V * 3u + 2u] = N;
 }
 
-void VoxelOceanRingWrite(uint V, float3 Local, float3 SamplePoint, float Depth, float Land, float3 Up, float3 Tangent, uint Color)
+// Stage WM3: the texture coordinate word holding the vertex's water level (cm over the sea sphere),
+// in the ocean's own pass's layout (VOXEL_OCEAN_RING_OWN_WORDS words: FVoxelOceanRingProvider's).
+#define VOXEL_OCEAN_RING_OWN_WORDS 7u
+#define VOXEL_OCEAN_RING_LEVEL_WORD 6u
+
+void VoxelOceanRingWrite(uint V, float3 Local, float3 SamplePoint, float Depth, float Land, float3 Up, float3 Tangent, uint Color, float Level)
 {
     RingPositions[V * 3u] = Local.x;
     RingPositions[V * 3u + 1u] = Local.y;
@@ -128,14 +178,29 @@ void VoxelOceanRingWrite(uint V, float3 Local, float3 SamplePoint, float Depth, 
     RingTexCoords[T + 5u] = asuint(Land);
     for (uint K = 6u; K < RingTexWords; K++)
         RingTexCoords[T + K] = 0u;
+    if (RingTexWords == VOXEL_OCEAN_RING_OWN_WORDS)
+        RingTexCoords[T + VOXEL_OCEAN_RING_LEVEL_WORD] = asuint(Level);
     RingColors[V] = Color;
 }
 
-// Culled by the land: it stands above the sea at the vertex by more than the cull height plus the
-// slope bound over the triangles' reach (Spacing: the vertex's cell).
+// Culled by the land: it stands above the water at the vertex by more than the cull height plus the
+// slope bound over the triangles' reach (Spacing: the vertex's cell; Land: the depth under the
+// water's level, cm).
 bool VoxelOceanRingUnderLand(float Land, float Spacing)
 {
     return RingCull.x >= 0.0f && Land < -(RingCull.x + RingCull.y * (2.83f * Spacing + RingCull.z));
+}
+
+// Stage W9b: the water's fifth slice (x its level, cm over the sea sphere; y a lake's weight, 0 off
+// lakes) at a plane offset in a clip level: its texel's (not blended: VoxelOceanClipStaticWaterAt's
+// note).
+float4 VoxelOceanRingWaterAt(FVoxelOceanClipFrame F, FVoxelOceanClipLevel CL, float2 Offset)
+{
+    const int Size = int(F.Size + 0.5f);
+    const float3 UV = VoxelOceanClipStorageUV(F, CL, Offset);
+    const int2 T = int2(floor(UV.xy * F.Size));
+    const int2 S = int2((T.x % Size + Size) % Size, (T.y % Size + Size) % Size);
+    return RingStatic.Load(int4(S, VOXEL_OCEAN_CLIP_STATIC_SLICES * int(UV.z + 0.5f) + 4, 0));
 }
 
 [numthreads(64, 1, 1)]
@@ -150,7 +215,10 @@ void RingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
         RingArgs[3] = 0u;
         RingArgs[4] = 0u;
     }
-    if (V >= RingVertices) return;
+    // Stage WM3: V is the buffer's vertex; VL its layer's (the lake layer's after the sea's).
+    if (V >= RingVertices * (RingLakeLayer != 0u ? 2u : 1u)) return;
+    const bool bLakeLayer = V >= RingVertices;
+    const uint VL = bLakeLayer ? V - RingVertices : V;
     const FVoxelOceanClipFrame F = VOXEL_OCEAN_RING_FRAME;
     const float3 CamToOrigin = RingFrame0.xyz;
     const float3 Camera = RingFrame1.xyz;
@@ -158,10 +226,10 @@ void RingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
     const uint RingVerticesAll = RingSlots * uint(Side * Side);
     const int Count = int(RingCount);
 
-    if (V < RingVerticesAll)
+    if (VL < RingVerticesAll)
     {
-        const uint I = V / uint(Side * Side);
-        const uint K = V - I * uint(Side * Side);
+        const uint I = VL / uint(Side * Side);
+        const uint K = VL - I * uint(Side * Side);
         const int X = int(K % uint(Side)) - RingHalf;
         const int Y = int(K / uint(Side)) - RingHalf;
         if (int(I) >= Count)
@@ -182,33 +250,99 @@ void RingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
         // The static layer of its level (the depth, the land), the waves at its scale.
         const FVoxelOceanClipLevel CL = VOXEL_OCEAN_RING_CLIP_LEVEL(P.Level);
         const float3 SUV = VoxelOceanClipStorageUV(F, CL, VoxelOceanClipPlaneOffset(F, X3));
-        const float4 S0 = RingStatic.SampleLevel(RingSampler, float3(SUV.xy, 4.0f * SUV.z), 0.0f);
+        const float4 S0 = RingStatic.SampleLevel(RingSampler, float3(SUV.xy, float(VOXEL_OCEAN_CLIP_STATIC_SLICES) * SUV.z), 0.0f);
         const float Spacing = P.Level == int(I) ? L.Spacing : Next.Spacing;
-        // (A level not valid yet holds nothing to cull by.)
-        if (CL.Valid > 0.5f && VoxelOceanRingUnderLand(S0.z, Spacing))
+        float Level = 0.0f;
+        bool bLake = false;
+        bool bDilated = false;
+        bool bLandCull = false;
+        if (bLakeLayer)
         {
-            VoxelOceanRingWriteNothing(V);
-            return;
+            // Stage WM3, the lake layer: its texel's lake level or, off a lake, the highest lake's
+            // among the eight texels a ring cell away; none: nothing.
+            if (CL.Valid > 0.5f)
+            {
+                const float2 PlaneOffset = VoxelOceanClipPlaneOffset(F, X3);
+                const float4 Own = VoxelOceanRingWaterAt(F, CL, PlaneOffset);
+                Level = Own.x;
+                bLake = Own.y > 0.0f;
+                if (!bLake)
+                {
+                    // Every texel within a ring cell of it (the ring's cell can be wider than its
+                    // static level's texel: a lake in a texel between the cell's corners counts).
+                    const int Reach = clamp(int(ceil(Spacing / max(CL.Spacing, 1.0f) - 0.01f)), 1, 2);
+                    const float Step = Spacing / float(Reach);
+                    [loop]
+                    for (int DY = -Reach; DY <= Reach; DY++)
+                    {
+                        [loop]
+                        for (int DX = -Reach; DX <= Reach; DX++)
+                        {
+                            if (DX == 0 && DY == 0) continue;
+                            const float4 Near = VoxelOceanRingWaterAt(F, CL, PlaneOffset + float2(float(DX), float(DY)) * Step);
+                            if (Near.y > 0.0f && (!bDilated || Near.x > Level))
+                            {
+                                Level = Near.x;
+                                bDilated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!bLake && !bDilated)
+            {
+                VoxelOceanRingWriteNothing(V);
+                return;
+            }
+        }
+        else
+        {
+            // The sea layer: the land cull (the land stands above the sea by more than the cull
+            // height plus the slope bound over the triangles' reach, so every triangle using the
+            // vertex lies under the terrain; an inland basin's texel, its sentinel).
+            bLandCull = CL.Valid > 0.5f && VoxelOceanRingUnderLand(S0.z, Spacing);
+            if (bLandCull && !VoxelOceanRingDebug())
+            {
+                VoxelOceanRingWriteNothing(V);
+                return;
+            }
         }
         const FVoxelOceanClipPick Pick = VoxelOceanRingPick(X3, P.Scale);
-        const float3 D = VoxelOceanClipSample(RingDisplacement, RingSampler, Pick).xyz;
+        float3 D = VoxelOceanClipSample(RingDisplacement, RingSampler, Pick).xyz;
+        // Stage WM3: the waves fade with the water's depth under the vertex (its land under the
+        // water's level, cm) over the last RingWaveFade of it, to none at the shoreline: a crest
+        // can't climb out over the land. (An inland basin's sentinel, under a lake: deep.)
+        const float WaterDepth = S0.z < -5.0e5f ? 1.0e6f : S0.z + Level;
+        if (CL.Valid > 0.5f && RingWaveFade > 0.0f) D *= saturate(WaterDepth / RingWaveFade);
         const float3 Up = normalize(X3 + Camera);
         const float3 T1 = normalize(F.E1 - Up * dot(F.E1, Up));
-        VoxelOceanRingWrite(V, X3 + D + CamToOrigin, VoxelOceanRotate(RingRotation, X3), S0.x, S0.z, Up, T1, VoxelOceanRingColorOf(int(I)));
+        // (Raised to its level along the radial; the sample point stays on the sea sphere: the
+        // clipmap's plane projects along the radial, so its lookups are the same there.)
+        const uint Color = VoxelOceanRingDebug() ? VoxelOceanRingDebugColorOf(CL.Valid > 0.5f, bLandCull, bDilated, bLake)
+            : VoxelOceanRingColorOf(int(I));
+        VoxelOceanRingWrite(V, X3 + D + Up * Level + CamToOrigin, VoxelOceanRotate(RingRotation, X3), S0.x, WaterDepth, Up, T1, Color, Level);
         return;
     }
 
     // The far sphere (its colour: white).
-    const uint FV = V - RingVerticesAll;
+    const uint FV = VL - RingVerticesAll;
     const float3 Dir = FarDirections[FV].xyz;
-    const float Land = FarLand[FV];
+    // Stage WM3: the sea layer at the sea's level, culled by its land as before; the lake layer at
+    // its vertex's lake level (FarDepthCS: none, nothing), no land cull.
+    const float FarLevel = bLakeLayer ? FarLand[FV * 2u + 1u] : 0.0f;
+    if (bLakeLayer && FarLevel == VOXEL_OCEAN_RING_FAR_NO_LAKE)
+    {
+        VoxelOceanRingWriteNothing(V);
+        return;
+    }
+    const float Land = FarLand[FV * 2u] == -1.0e6f ? -1.0e6f : FarLand[FV * 2u] + FarLevel;
     // R2 (G2): an inland basin (FarDepthCS's VOXEL_OCEAN_BASIN_DEPTH, exactly -1e6 cm) is culled
     // whatever the far cell's slope reach: past ~80 km of sea radius that reach outgrew the
     // sentinel, and from altitude every basin below sea level drew as open sea. The sentinel is
     // matched exactly: land over 10 km high reads below -1e6 too, and stays under the reach test.
     // A basin is ringed by land above the sea, which covers the dropped triangles' edges; one
     // within a far cell of open sea can leave a cell-wide gap there (seen only from far off).
-    if (VoxelOceanRingUnderLand(Land, RingCull.w) || (RingCull.x >= 0.0f && Land == -1.0e6f))
+    if (!bLakeLayer && (VoxelOceanRingUnderLand(Land, RingCull.w) || (RingCull.x >= 0.0f && Land == -1.0e6f)))
     {
         VoxelOceanRingWriteNothing(V);
         return;
@@ -250,6 +384,7 @@ void RingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
     // rings (stage W3f: the ocean's own pass leaves those out for a view from near or under the
     // surface, which would see them from above).
     const uint Rgb = RingFrame0.w > 0.5f ? 0x00ff00ffu : 0x00ffffffu;
-    VoxelOceanRingWrite(V, X3 - Up * Sink + CamToOrigin, VoxelOceanRotate(RingRotation, X3), max(Land, 0.0f), Land, Up, T1,
-        Rgb | (Sink > 0.0f ? 0u : 0xff000000u));
+    // (Stage WM3: raised to its water's level along the radial; the sample point on the sea sphere.)
+    VoxelOceanRingWrite(V, X3 + Up * (FarLevel - Sink) + CamToOrigin, VoxelOceanRotate(RingRotation, X3), max(Land, 0.0f), Land, Up, T1,
+        Rgb | (Sink > 0.0f ? 0u : 0xff000000u), FarLevel);
 }

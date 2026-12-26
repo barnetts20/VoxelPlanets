@@ -1,8 +1,8 @@
 // VoxelLandGPU.h - The land bake on the GPU for sampling (VoxelLandSample.ush): its buffers,
 // uploaded once per bake on the render thread, and the shader parameters every pass that
 // evaluates the density binds (the density check, the brick mesher, the ocean pages); and the
-// caves' (K1: the cave bake and constants, for the passes that carve them, and the mesher's
-// gathered lists' layouts). Private to the module: it pulls in the render graph headers.
+// caves' (the cave bake and constants, for the passes that carve them). Private to the module: it
+// pulls in the render graph headers.
 
 #pragma once
 
@@ -27,6 +27,8 @@ struct FVoxelLandBakeGPU
     TRefCountPtr<FRDGPooledBuffer> Relief;   // four cells per word (the local relief)
     TRefCountPtr<FRDGPooledBuffer> Province; // four cells per word (the province, T4c)
     TRefCountPtr<FRDGPooledBuffer> Water;
+    TRefCountPtr<FRDGPooledBuffer> WaterMap;     // WM2: FVoxelLandBake::WaterMap
+    TRefCountPtr<FRDGPooledBuffer> WaterLevel;   // and WaterBodyLevel
 };
 
 /** T5c: the GPU copy of an FVoxelLandClimateField (render thread only): its entries. */
@@ -48,42 +50,11 @@ struct FVoxelLandNoiseGPU
     TRefCountPtr<FRDGPooledBuffer> Words;
 };
 
-/** K1: the GPU copy of an FVoxelLandCaveBake (render thread only): its words. */
+/** The GPU copy of an FVoxelLandCaveBake (render thread only): its words. */
 struct FVoxelLandCaveBakeGPU
 {
     TRefCountPtr<FRDGPooledBuffer> Words;
 };
-
-/** K1: a gathered cave primitive (FVoxelCavePrim in VoxelLandCaves.ush): its places and radii,
- *  depth, kind and flags. The mesher's gather pass writes VOXEL_CAVE_MAX_PRIMS a list. */
-struct FVoxelCavePrimGPU
-{
-    float Values[13] = {};
-    uint32 Kind = 0;
-    uint32 Flags = 0;
-    uint32 Pad = 0;
-};
-static_assert(sizeof(FVoxelCavePrimGPU) == 64, "Must match FVoxelCavePrim in VoxelLandCaves.ush");
-
-/** K1: a brick's face slot's list head (FVoxelCaveListHead in VoxelLandCaves.ush): its region
- *  and its list's count. The mesher's gather pass writes VOXEL_CAVE_SLOTS a brick. */
-struct FVoxelCaveListHeadGPU
-{
-    uint32 Words[12] = {};
-};
-static_assert(sizeof(FVoxelCaveListHeadGPU) == 48, "Must match FVoxelCaveListHead in VoxelLandCaves.ush");
-
-/** K1: the slots a brick's gather writes (VOXEL_CAVE_SLOTS) and the primitives a slot holds
- *  (VOXEL_CAVE_MAX_PRIMS), as VoxelLandCaves.ush defines them. */
-namespace VoxelLandGPU
-{
-    constexpr uint32 CaveSlots = 3;
-    constexpr uint32 CaveMaxPrims = 64;
-    /** The gather pass's node grid per face slot (VOXEL_CAVE_NODES FVoxelCaveNode of 44 bytes),
-     *  kept in a scratch buffer rather than thread-local memory (VOXEL_CAVE_GATHER_BUFFERS). */
-    constexpr uint32 CaveNodesPerSlot = 144;
-    constexpr uint32 CaveNodeBytes = 44;
-}
 
 /** Declared in the shader by VoxelLandParameters.ush, read by VoxelLandSample.ush and the land
  *  branch of VoxelDensitySample.ush. Included flat in a pass's parameters
@@ -184,6 +155,12 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVoxelLandShaderParameters, )
     SHADER_PARAMETER(float, LandRiverValleyScale)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, LandWater)   // R2: the lakes' levels (the debug views read them too)
     SHADER_PARAMETER(uint32, LandHasWater)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LandWaterMap)     // WM2: the coarse water map (VoxelLandWaterMap.ush)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, LandWaterLevel)  // its bodies' levels
+    SHADER_PARAMETER(uint32, LandHasWaterMap)
+    SHADER_PARAMETER(FVector4f, LandWaterShapeA)
+    SHADER_PARAMETER(FVector4f, LandWaterShapeB)
+    SHADER_PARAMETER(FVector4f, LandWaterShelf)
     SHADER_PARAMETER(float, LandRiverCarve)
     SHADER_PARAMETER(float, LandRiverDepthScale)
     SHADER_PARAMETER(float, LandRiverFloodplainScale)
@@ -276,74 +253,118 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVoxelLandShaderParameters, )
     SHADER_PARAMETER(float, LandPolarDuneFade)
 END_SHADER_PARAMETER_STRUCT()
 
-/** K1: the caves' inputs (VoxelCaveParameters.ush; FVoxelCaveConstants, VoxelLandCaves.h, holds
- *  the same names): the cave bake and the constants. Included flat in the parameters of the
- *  passes that carve caves (the density check, the brick mesher's sample and gather passes). */
+/** The caves' inputs (VoxelCaveParameters.ush; FVoxelCaveConstants, VoxelLandCaves.h, holds the
+ *  same names): the cave bake and the constants. Included flat in the parameters of the passes
+ *  that carve caves (the density check, the brick mesher's sample pass). */
 BEGIN_SHADER_PARAMETER_STRUCT(FVoxelCaveShaderParameters, )
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CaveBake)
     SHADER_PARAMETER(uint32, CaveOn)
     SHADER_PARAMETER(uint32, CaveSeed)
     SHADER_PARAMETER(uint32, CaveCellsPerBake)
-    SHADER_PARAMETER(uint32, CaveLevels)
-    SHADER_PARAMETER(uint32, CaveRoughCells)
-    SHADER_PARAMETER(uint32, CaveRoughOctaves)
-    SHADER_PARAMETER(uint32, CaveSeaCells)
+    SHADER_PARAMETER(uint32, CaveLevelsMax)
     SHADER_PARAMETER(float, CaveCellM)
-    SHADER_PARAMETER(float, CaveLevelM)
-    SHADER_PARAMETER(float, CaveTableShare)
-    SHADER_PARAMETER(float, CaveFloorClearM)
-    SHADER_PARAMETER(float, CavePhiWaveCells)
-    SHADER_PARAMETER(float, CavePhiNoiseM)
-    SHADER_PARAMETER(float, CavePhiJitterM)
-    SHADER_PARAMETER(float, CavePhiNoiseSlope)
-    SHADER_PARAMETER(float, CaveTrunkFlowLo)
-    SHADER_PARAMETER(float, CaveTrunkFlowHi)
-    SHADER_PARAMETER(float, CaveRadiusM)
-    SHADER_PARAMETER(float, CaveRadiusSpread)
-    SHADER_PARAMETER(float, CaveTrunkGain)
-    SHADER_PARAMETER(float, CaveRadiusMaxM)
     SHADER_PARAMETER(float, CaveKarstLo)
     SHADER_PARAMETER(float, CaveKarstHi)
-    SHADER_PARAMETER(float, CaveKarstSlack)
-    SHADER_PARAMETER(float, CaveActiveShare)
-    SHADER_PARAMETER(float, CaveTrunkActive)
-    SHADER_PARAMETER(float, CaveChamberShare)
-    SHADER_PARAMETER(float, CaveChamberRadiusM)
-    SHADER_PARAMETER(float, CaveChamberSquash)
-    SHADER_PARAMETER(float, CaveShaftShare)
-    SHADER_PARAMETER(float, CaveShaftRadiusM)
-    SHADER_PARAMETER(float, CaveMouthShare)
-    SHADER_PARAMETER(float, CaveDolineShare)
-    SHADER_PARAMETER(float, CaveDolineRadiusM)
-    SHADER_PARAMETER(float, CaveDolineHeadM)
-    SHADER_PARAMETER(float, CaveDolineFunnel)
-    SHADER_PARAMETER(float, CaveDolineBowlM)
+    SHADER_PARAMETER(float, CaveReliefLoM)
+    SHADER_PARAMETER(float, CaveReliefHiM)
+    SHADER_PARAMETER(float, CaveTableShare)
+    SHADER_PARAMETER(float, CaveFloorClearM)
+    SHADER_PARAMETER(float, CaveBandDepthM)
+    SHADER_PARAMETER(float, CaveLevelM)
+    SHADER_PARAMETER(float, CaveLevelReliefM)
+    SHADER_PARAMETER(float, CaveCanyonShare)
+    SHADER_PARAMETER(float, CaveCrawlShare)
+    SHADER_PARAMETER(float, CaveCanyonReliefLoM)
+    SHADER_PARAMETER(float, CaveCanyonReliefHiM)
+    SHADER_PARAMETER(float, CaveTrunkFlowLo)
+    SHADER_PARAMETER(float, CaveTrunkFlowHi)
+    SHADER_PARAMETER(float, CaveTrunkGain)
+    SHADER_PARAMETER(float, CaveEntranceShare)
+    SHADER_PARAMETER(uint32, CavePassageCells)
+    SHADER_PARAMETER(uint32, CaveWarpCells)
+    SHADER_PARAMETER(uint32, CaveWarpFineCells)
+    SHADER_PARAMETER(uint32, CaveWidthCells)
+    SHADER_PARAMETER(uint32, CaveStyleCells)
+    SHADER_PARAMETER(float, CaveWarpAmount)
+    SHADER_PARAMETER(float, CaveWarpFineAmount)
+    SHADER_PARAMETER(float, CavePassageOctave)
+    SHADER_PARAMETER(float, CavePassageWidthM)
+    SHADER_PARAMETER(float, CaveMinHalfM)
+    SHADER_PARAMETER(float, CaveWidthSpread)
+    SHADER_PARAMETER(float, CaveWidthMaxFactor)
+    SHADER_PARAMETER(float, CaveGradFloor)
+    SHADER_PARAMETER(float, CaveTubeAspect)
+    SHADER_PARAMETER(float, CaveFloorFill)
+    SHADER_PARAMETER(float, CaveCrawlWidth)
+    SHADER_PARAMETER(float, CaveCrawlAspect)
+    SHADER_PARAMETER(float, CaveCanyonDepth)
+    SHADER_PARAMETER(float, CaveCanyonWidth)
+    SHADER_PARAMETER(uint32, CaveTiltCells)
+    SHADER_PARAMETER(uint32, CaveWanderCells)
+    SHADER_PARAMETER(uint32, CaveWanderRegionCells)
+    SHADER_PARAMETER(float, CaveTiltM)
+    SHADER_PARAMETER(float, CaveWanderM)
+    SHADER_PARAMETER(float, CaveWanderRegionMax)
+    SHADER_PARAMETER(float, CaveSlopeMax)
+    SHADER_PARAMETER(uint32, CaveConnectCells)
+    SHADER_PARAMETER(uint32, CaveMouthCells)
+    SHADER_PARAMETER(uint32, CaveSystemCells)
+    SHADER_PARAMETER(float, CaveConnectShare)
+    SHADER_PARAMETER(float, CaveMouthOpenShare)
+    SHADER_PARAMETER(float, CaveSystemShare)
+    SHADER_PARAMETER(float, CaveWallIncisionLoM)
+    SHADER_PARAMETER(float, CaveWallIncisionHiM)
+    SHADER_PARAMETER(float, CaveWallOpenShare)
+    SHADER_PARAMETER(uint32, CaveCavernCells0)
+    SHADER_PARAMETER(uint32, CaveCavernCells1)
+    SHADER_PARAMETER(uint32, CaveCavernCells2)
+    SHADER_PARAMETER(float, CaveCavernRadius0)
+    SHADER_PARAMETER(float, CaveCavernRadius1)
+    SHADER_PARAMETER(float, CaveCavernRadius2)
+    SHADER_PARAMETER(float, CaveCavernShare0)
+    SHADER_PARAMETER(float, CaveCavernShare1)
+    SHADER_PARAMETER(float, CaveCavernShare2)
+    SHADER_PARAMETER(float, CaveCavernSquashMin)
+    SHADER_PARAMETER(float, CaveCavernSquashMax)
+    SHADER_PARAMETER(float, CaveCavernWarp)
+    SHADER_PARAMETER(float, CaveCavernBlendM)
+    SHADER_PARAMETER(float, CaveCavernReliefShare)
+    SHADER_PARAMETER(float, CaveCavernReliefMaxM)
+    SHADER_PARAMETER(float, CaveRubbleM)
+    SHADER_PARAMETER(uint32, CaveEntranceCells)
+    SHADER_PARAMETER(float, CaveRampDepthM)
+    SHADER_PARAMETER(float, CaveRampReliefMaxM)
+    SHADER_PARAMETER(float, CaveRampSlope)
+    SHADER_PARAMETER(float, CaveRampHillM)
+    SHADER_PARAMETER(float, CaveSinkholeRadiusM)
+    SHADER_PARAMETER(float, CaveSinkholeLobes)
+    SHADER_PARAMETER(float, CaveCoverM)
+    SHADER_PARAMETER(float, CaveCoverSlope)
     SHADER_PARAMETER(float, CaveDeepCellM)
     SHADER_PARAMETER(float, CaveDepthM)
     SHADER_PARAMETER(float, CaveShallowDepthM)
-    SHADER_PARAMETER(float, CaveRoughM)
-    SHADER_PARAMETER(float, CaveRoughGain)
+    SHADER_PARAMETER(float, CaveBandSlackM)
+    SHADER_PARAMETER(float, CaveMaxRadiusM)
+    SHADER_PARAMETER(float, CaveEdgeCells)
+    SHADER_PARAMETER(uint32, CaveRoughOctaves)
+    SHADER_PARAMETER(float, CaveRoughRidge)
+    SHADER_PARAMETER(float, CaveRidgeWaveM)
+    SHADER_PARAMETER(float, CaveRoughShare)
+    SHADER_PARAMETER(float, CaveRoughWave)
     SHADER_PARAMETER(float, CaveBeddingM)
     SHADER_PARAMETER(float, CaveBeddingWaveM)
     SHADER_PARAMETER(float, CaveBlendM)
-    SHADER_PARAMETER(float, CaveBandSlackM)
+    SHADER_PARAMETER(uint32, CaveSeaCells)
     SHADER_PARAMETER(float, CaveSeaShare)
     SHADER_PARAMETER(float, CaveSeaCoastM)
-    SHADER_PARAMETER(float, CaveSeaZM)
-    SHADER_PARAMETER(float, CaveSeaRadiusM)
     SHADER_PARAMETER(float, CaveSeaReliefM)
+    SHADER_PARAMETER(float, CaveSeaRadiusM)
     SHADER_PARAMETER(float, CaveSeaTall)
+    SHADER_PARAMETER(float, CaveSeaZM)
     SHADER_PARAMETER(float, CaveSeaFloorM)
+    SHADER_PARAMETER(float, CaveSeaLengthM)
     SHADER_PARAMETER(float, CaveSeaRoofM)
     SHADER_PARAMETER(float, CaveSeaCoverM)
-    SHADER_PARAMETER(float, CaveFloorFill)
-    SHADER_PARAMETER(float, CaveCanyonDepth)
-    SHADER_PARAMETER(float, CaveCanyonWidth)
-    SHADER_PARAMETER(float, CaveMeander)
-    SHADER_PARAMETER(float, CaveMeanderZM)
-    SHADER_PARAMETER(float, CaveCoverM)
-    SHADER_PARAMETER(float, CaveCoverSlope)
-    SHADER_PARAMETER(float, CaveMaxRadiusM)
 END_SHADER_PARAMETER_STRUCT()
 
 /** The land debug views' inputs (VoxelLandDebug.ush, declared in VoxelBrickMesherGPU.usf):
@@ -380,7 +401,7 @@ namespace VoxelLandGPU
      *  noise surface, one-element stand-ins. */
     FVoxelLandDebugParameters GetDebugParameters(FRDGBuilder& GraphBuilder, const FVoxelDensityGPUData& Density, int32 Mode, double SeaRadius);
 
-    /** Render thread. K1: the caves' parameters of Density: its constants and its cave bake
+    /** Render thread. The caves' parameters of Density: its constants and its cave bake
      *  (uploaded the first time any pass asks and kept with it), or CaveOn 0 and a one-element
      *  stand-in when it has no caves (the noise surface, caves off, no cave bake). */
     FVoxelCaveShaderParameters GetCaveParameters(FRDGBuilder& GraphBuilder, const FVoxelDensityGPUData& Density);

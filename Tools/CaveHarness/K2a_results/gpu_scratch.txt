@@ -1,0 +1,3 @@
+test_field.hlsl
+exit 0
+OpTypeArray: 0; Function-scope variables: 0; SPIR-V words: 110622

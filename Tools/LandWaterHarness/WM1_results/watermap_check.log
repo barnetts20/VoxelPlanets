@@ -1,0 +1,10 @@
+planet n512: N 512, R 1000 km; 1041347 sea cells in 4 regions; 734 lakes
+built in 0.22 s (one thread): 734 lakes (0 unnamed, 0 dropped), 1041347 sea cells, 1164 lake cells, 61822 land cells near a body
+built again with the propagations on two threads in 0.14 s: the same map
+1. bodies: 0 wrong sea/land cells, 0 wrong lake cells
+2. distances: 20000 cells, error mean 0.0002 p99 0.0002 max 0.1268 cells; land's nearest body differing from brute force: 1
+3a. across the faces' edges: 5982 pairs 1 m apart near water, largest change 1.30 m (cells 3068 m); body changes 0
+3b. gradient against central differences: 20000 points, largest error 0.005 of its length; mean length 1.061
+3c. at the cells' centres: 0 of 20000 differ from the cell
+wrote n512_watermap.ppm
+fails=0

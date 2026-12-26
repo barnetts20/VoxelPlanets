@@ -15,8 +15,16 @@
 //      (unit; zero unknown), each as (T1, T2) components
 //   2: the field's beach slope, the coastal field's A, B and cover
 //   3: the coastal field's gradients of A and of B, as (T1, T2) components
+//   4: stage W9b (Design/InlandWater.md): the lake's level (cm over the sea sphere), the kept lake's
+//      weight (VoxelOceanLakeAt: the debug views' lake colour where it is at least 0.5; stage WM3:
+//      at least 1e-3 wherever the level holds, a lake within the texel's half-diagonal counting),
+//      the calm of the long bands and of band 2 (a lake's: the waves its fetch can't raise; 0 the
+//      open sea's)
+// On a lake (weight over 0): the depth the waves feel is under its level, and no shore field or
+// coastal field (the sea's surf and drain stay off its water).
 // (T1, T2: the tangent basis at the texel's point, T1 the plane's E1 made tangent, T2 = Up x T1;
-// planet frame). Slice 4 Slot + c of the static arrays, at the texel's toroidal place.
+// planet frame). Slice VOXEL_OCEAN_CLIP_STATIC_SLICES x Slot + c of the static arrays, at the texel's
+// toroidal place.
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/VoxelPlanets/Private/VoxelDensityCore.ush"
@@ -64,6 +72,11 @@ float4 StaticSlopeVar;
 Texture2D StaticCharts;
 Texture2DArray StaticShore;
 
+// Stage W9b: a lake's waves (until its fetch is known, W9b2): the long bands' share kept, band 2's.
+// The shortest band (band 3, the chop) is the wind's alone and stays.
+#define VOXEL_OCEAN_LAKE_LONG_KEEP 0.0f
+#define VOXEL_OCEAN_LAKE_SHORT_KEEP 0.35f
+
 // The components of a tangent vector V (planet frame) along the basis at Up.
 float2 VoxelOceanClipTangentOf(float3 V, float3 T1, float3 T2)
 {
@@ -95,10 +108,24 @@ void ClipStaticCS(uint3 Id : SV_DispatchThreadID)
     const int LY = StaticCameraLattice.y + int(round(Steps.y));
     const int LZ = StaticCameraLattice.z + int(round(Steps.z));
     const FVoxelOceanPointShore PointShore = VoxelOceanPointShoreAt(LX, LY, LZ);
-    const FVoxelOceanWaveDepth Wave = VoxelOceanWaveDepthAt(LX, LY, LZ, max(2.0f * StaticSpacing, DepthFootprint), PointShore, false);
+    FVoxelOceanWaveDepth Wave = VoxelOceanWaveDepthAt(LX, LY, LZ, max(2.0f * StaticSpacing, DepthFootprint), PointShore, false);
     float Land = VoxelOceanDepthAt(LX, LY, LZ, StaticSpacing, false);
+    // Stage W9b: a kept lake (within a bake cell of its water): its level and the waves under it.
+    // Stage WM3: by the land's own lake rule (VoxelOceanLakeAt), and a texel any lake reaches within
+    // its half-diagonal takes that lake's level too (for the rings' lake layer: not the lake's
+    // waves), so a lake smaller than a coarse level's texel isn't missed there. An inland basin
+    // stays the sea layer's cull under a lake too (the lake layer draws the lake).
+    const float3 LakeNear = VoxelOceanLakeNearAt(LX, LY, LZ, T1, T2, 0.71f * StaticSpacing);
+    const bool bLake = LakeNear.y > 0.75f;
+    const bool bLakeLevel = LakeNear.y > 0.0f;
+    const float LevelCm = LakeNear.x;
     if (PointShore.bBasin && (Land > 0.0f || Wave.Depth > 0.0f))
         Land = VOXEL_OCEAN_BASIN_DEPTH;
+    if (bLake)
+    {
+        Wave.Depth += LevelCm;
+        Wave.Code = 0u;
+    }
 
     // The shore field and the coastal field there (as the waves would read them).
     const FVoxelOceanShoreFrame Frame = VoxelOceanShoreFrameOfTable(StaticCharts, max(int(W.FFT.y), 1));
@@ -107,15 +134,23 @@ void ClipStaticCS(uint3 Id : SV_DispatchThreadID)
     FVoxelOceanCoastLayout CoastLayout = VoxelOceanCoastLayoutOfTable(StaticCharts, max(int(W.FFT.y), 1));
     CoastLayout.WindowOn = 0.0f;
     CoastLayout.Fade = 1.0f;
-    const FVoxelOceanShore Shore = VoxelOceanShoreAt(P, Up, W, Frame, CoastLayout, Wave.Depth, StaticShore);
+    // (No struct-valued ?: in HLSL 2021.)
+    FVoxelOceanShore Shore = VoxelOceanShoreNone();
+    if (!bLake) Shore = VoxelOceanShoreAt(P, Up, W, Frame, CoastLayout, Wave.Depth, StaticShore);
 
     const int2 S = int2((StaticOriginMod.x + I) % Size, (StaticOriginMod.y + J) % Size);
-    const int Base = 4 * int(StaticSlot);
+    const int Base = VOXEL_OCEAN_CLIP_STATIC_SLICES * int(StaticSlot);
     const float2 Dir = VoxelOceanClipTangentOf(VoxelOceanRotateBack(W.Rotation, Shore.Direction), T1, T2);
     const float2 Rise = VoxelOceanClipTangentOf(Wave.Rise, T1, T2);
     StaticOut[int3(S, Base)] = float4(Wave.Depth, VoxelOceanBedSlopeOf(Wave.Code), Land, Shore.Distance);
     StaticOut[int3(S, Base + 1)] = float4(Dir, Rise);
     StaticOut[int3(S, Base + 2)] = float4(Shore.Slope, Shore.Coast.A, Shore.Coast.B, Shore.Coast.Cover);
     StaticOut[int3(S, Base + 3)] = float4(VoxelOceanClipTangentOf(Shore.Coast.GradA, T1, T2), VoxelOceanClipTangentOf(Shore.Coast.GradB, T1, T2));
+    // (Stage WM3: y the lake's weight at the texel's point, at least 1e-3 wherever x holds a lake's
+    // level: the rings' lake layer's mark, and bilinear the surface pass's lake edge, where the
+    // weight is a half, the debug views' lake colour's; z, w a lake's calm, its own texels only.)
+    StaticOut[int3(S, Base + 4)] = bLakeLevel ? float4(LevelCm, max(LakeNear.z, 1.0e-3f),
+        bLake ? 1.0f - VOXEL_OCEAN_LAKE_LONG_KEEP : 0.0f, bLake ? 1.0f - VOXEL_OCEAN_LAKE_SHORT_KEEP : 0.0f)
+        : float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (StaticFoamHistoryOn != 0u) StaticFoamHistoryOut[int3(S, int(StaticSlot))] = -1.0f;
 }

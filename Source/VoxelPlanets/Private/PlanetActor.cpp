@@ -24,7 +24,19 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "Serialization/MemoryReader.h"
+#include "Serialization/MemoryWriter.h"
+#include "UObject/UnrealType.h"
 #include "VoxelBrickTerrain.h"
+
+// Stage P1k: the climate snapshot on disk.
+static TAutoConsoleVariable<int32> CVarVoxelLandClimateCache(
+    TEXT("voxel.Land.ClimateCache"), 1,
+    TEXT("Stage P1k. 1 (default): a terrestrial planet's climate snapshot is kept on disk (Saved/VoxelLand/Climate_<key>.vcm), keyed by what the ")
+    TEXT("capture is for (the bake's climate base, the atmosphere's seed and model, its ground) and the atmosphere's sim settings; a build ")
+    TEXT("that finds one takes it at once instead of waiting for the sim's spin-up and climate window (its sim still restarts on the new ")
+    TEXT("ground). 0: always captured, nothing read or written. Delete the files after changing CloudAtmosphere's sim code."),
+    ECVF_Default);
 
 // Stage P1h (S6): the atmosphere from a terrestrial planet's first tick.
 static TAutoConsoleVariable<int32> CVarVoxelPlanetEarlyAtmosphere(
@@ -278,6 +290,16 @@ void APlanetActor::Tick(float DeltaTime)
         SpawnTimeline.NoteTick(FPlatformTime::Seconds() - TickStart);
         TickSpawnTimeline();
     };
+    // Stage P1k: the planet's part of the build's frame (its steps: the ESpent scopes).
+    FPlanetSpawnPart BuildPart(GetRunningSpawnTimeline(), FPlanetSpawnTimeline::EPart::Planet);
+
+    // Stage P1m (D-310): a background build's terrain meshes its first fill at the GPU feedback's
+    // rate too (SetBuildInBackground).
+    if (TerrainActor)
+    {
+        if (const TSharedPtr<FVoxelBrickTerrain> Bricks = TerrainActor->GetBrickTerrain())
+            Bricks->SetBackgroundFill(bBuildInBackground);
+    }
 
     // Deferred init - safe to spawn actors here.
     if (bPendingInitialize)
@@ -310,7 +332,7 @@ void APlanetActor::Tick(float DeltaTime)
         {
             SpawnTimeline.SetClimateOutcome(Generator != EVoxelSurfaceGenerator::Terrestrial || !LandClimate.bEnabled ? TEXT("off")
                 : !LandClimate.bWaitForClimate ? TEXT("not waited for")
-                : ClimateSim.IsValid() ? TEXT("snapshot") : TEXT("provisional model"));
+                : ClimateSim.IsValid() ? (bClimateFromDisk ? TEXT("snapshot, disk cache") : TEXT("snapshot")) : TEXT("provisional model"));
             SpawnTimeline.Mark(ESpawnMark::Climate);
         }
         // Stage T5d2: the land chain's climate for the settings the build has (the lapse rate, the
@@ -433,7 +455,18 @@ bool APlanetActor::TickLandBake()
         return NoiseReady() && bRivers;
     }
     if (!LandBaker.IsValid() || LandBaker->GetKey() != Key)
-        LandBaker = MakeShared<FVoxelLandBaker>(TerrestrialSettings, SeaRadius);
+    {
+        // Stage P1m: a bake its host prepared ahead (VoxelLand::PrepareBake), taken as it stands
+        // (finished, or still going: it goes on here, never twice).
+        LandBaker = VoxelLand::TakePreparedBaker(Key);
+        if (LandBaker.IsValid()) {
+            UE_LOG(LogVoxelPlanets, Log, TEXT("[Planet] %s: its bake %08x was prepared ahead (%s, %.0f%%)."), *GetName(), Key,
+                LandBaker->IsDone() ? TEXT("ready") : TEXT("still going"), 100.0f * LandBaker->GetProgress());
+        }
+        else
+            LandBaker = MakeShared<FVoxelLandBaker>(TerrestrialSettings, SeaRadius);
+    }
+    LandBaker->SetBudgeted(bBuildInBackground);
     LandBaker->Tick();
     if (!LandBaker->IsDone())
         return false;
@@ -906,6 +939,84 @@ bool APlanetActor::EnsureLandClimateBase()
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Stage P1k: the climate snapshot on disk
+// ---------------------------------------------------------------------------
+
+namespace PlanetClimateDisk
+{
+    constexpr uint32 Magic = 0x4D435056;   // "VPCM"
+    /** Bump when the snapshot's meaning changes (CloudAtmosphere's sim, the map's channels). */
+    constexpr uint32 Version = 1;
+
+    FString PathFor(uint32 Key)
+    {
+        return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("VoxelLand"), FString::Printf(TEXT("Climate_%08x.vcm"), Key));
+    }
+
+    /** The settings an object carries as text (object references by path, so a session's
+     *  pointers don't enter it), hashed. Transient properties are left out. */
+    uint32 SettingsHash(const UObject* Object)
+    {
+        if (!Object) return 0;
+        FString Text;
+        for (TFieldIterator<FProperty> It(Object->GetClass()); It; ++It)
+        {
+            const FProperty* Prop = *It;
+            if (Prop->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient)) continue;
+            for (int32 Index = 0; Index < Prop->ArrayDim; Index++)
+            {
+                FString Value;
+                Prop->ExportText_InContainer(Index, Value, Object, nullptr, nullptr, PPF_None);
+                Text += Prop->GetName();
+                Text += TEXT("=");
+                Text += Value;
+                Text += TEXT(";");
+            }
+        }
+        return FCrc::StrCrc32(*Text);
+    }
+
+    bool Load(uint32 Key, FAtmosphereClimateMap& Out)
+    {
+        TArray<uint8> Bytes;
+        if (!FFileHelper::LoadFileToArray(Bytes, *PathFor(Key), FILEREAD_Silent)) return false;
+        FMemoryReader Ar(Bytes);
+        uint32 FileMagic = 0, FileVersion = 0, FileKey = 0;
+        Ar << FileMagic << FileVersion << FileKey;
+        if (FileMagic != Magic || FileVersion != Version || FileKey != Key) return false;
+        Ar << Out.Width << Out.Height << Out.Turnovers;
+        Ar << Out.Cells << Out.Drift;
+        if (Ar.IsError() || Out.Width <= 0 || Out.Height <= 0 || Out.Cells.Num() != Out.Width * Out.Height
+            || (Out.Drift.Num() != 0 && Out.Drift.Num() != Out.Cells.Num()))
+            return false;
+        Out.bSnapshot = true;
+        Out.bSpinningUp = false;
+        return true;
+    }
+
+    /** On the thread pool: the map is const and shared, the file the key's own. */
+    void SaveAsync(uint32 Key, const TSharedPtr<const FAtmosphereClimateMap, ESPMode::ThreadSafe>& Map)
+    {
+        if (!Map.IsValid() || Map->Cells.Num() == 0) return;
+        Async(EAsyncExecution::ThreadPool, [Key, Map]()
+            {
+                TArray<uint8> Bytes;
+                FMemoryWriter Ar(Bytes);
+                uint32 FileMagic = Magic, FileVersion = Version, FileKey = Key;
+                int32 Width = Map->Width, Height = Map->Height;
+                float Turnovers = Map->Turnovers;
+                TArray<FVector4f> Cells = Map->Cells;
+                TArray<FVector4f> Drift = Map->Drift;
+                Ar << FileMagic << FileVersion << FileKey << Width << Height << Turnovers << Cells << Drift;
+                const FString Path = PathFor(Key);
+                IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true);
+                if (!FFileHelper::SaveArrayToFile(Bytes, *Path))
+                    UE_LOG(LogVoxelPlanets, Warning, TEXT("[Planet] The climate snapshot couldn't be written to %s."), *Path);
+            });
+    }
+}
+
 bool APlanetActor::UpdateClimateCapture()
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(APlanetActor::UpdateClimateCapture);
@@ -956,6 +1067,39 @@ bool APlanetActor::UpdateClimateCapture()
             ConfigureAtmosphere(PlanetRadius, OceanRadius);
             AtmosphereActor->RestartSimulation();
         }
+        // Stage P1k: THE SNAPSHOT FROM DISK, when this capture (the key) under these sim settings
+        // made one before: taken at once, as a fresh one would be. The sim restarted above all
+        // the same, so the weather drawn runs on the new ground.
+        bClimateFromDisk = false;
+        ClimateDiskKey = 0;
+        if (CVarVoxelLandClimateCache.GetValueOnGameThread() > 0 && AtmosphereActor)
+        {
+            ClimateDiskKey = HashCombine(HashCombine(Key, PlanetClimateDisk::Version),
+                PlanetClimateDisk::SettingsHash(AtmosphereActor->ActiveSimConfig()));
+            const TSharedPtr<FAtmosphereClimateMap, ESPMode::ThreadSafe> Loaded = MakeShared<FAtmosphereClimateMap, ESPMode::ThreadSafe>();
+            const double LoadStart = FPlatformTime::Seconds();
+            if (PlanetClimateDisk::Load(ClimateDiskKey, *Loaded))
+            {
+                Loaded->RequestSeconds = Now;
+                ClimateSim = Loaded;
+                bClimateFromDisk = true;
+                ClimateCaptureState = EVoxelPlanetClimateCapture::Captured;
+                if (bPendingInitialize && LandClimate.bWaitForClimate)
+                {
+                    // Shown at once, as a captured one is for a build (no fade over the new terrain).
+                    ClimateShown.Cells.Empty();
+                    ClimateFrom.Empty();
+                    ClimateTarget.Cells.Empty();
+                }
+                RebuildLandClimateTarget();
+                ClimateSnapshotStatusDelay = 0.0;
+                LandClimateStatus = TEXT("Snapshot from the disk cache; making the land's climate from it.");
+                UE_LOG(LogVoxelPlanets, Log, TEXT("[Planet] %s: the climate snapshot from the disk cache (%dx%d, %s) in %.0f ms."),
+                    *GetName(), Loaded->Width, Loaded->Height, *FPaths::GetCleanFilename(PlanetClimateDisk::PathFor(ClimateDiskKey)),
+                    (FPlatformTime::Seconds() - LoadStart) * 1000.0);
+                return true;
+            }
+        }
         // The provisional model shows until the snapshot (nothing shown yet: at once).
         if (!ClimateShown.IsValid())
             RebuildLandClimateTarget();
@@ -980,6 +1124,9 @@ bool APlanetActor::UpdateClimateCapture()
     {
         ClimateSim = Latest;
         ClimateCaptureState = EVoxelPlanetClimateCapture::Captured;
+        // Stage P1k: kept on disk for the next build of this capture.
+        if (ClimateDiskKey != 0 && CVarVoxelLandClimateCache.GetValueOnGameThread() > 0)
+            PlanetClimateDisk::SaveAsync(ClimateDiskKey, Latest);
         ShowAtOnce();
         RebuildLandClimateTarget();
         // Stage P1i: the status says whether the sim's climate was used, which only the map knows:
@@ -1096,7 +1243,8 @@ bool APlanetActor::TickClimateFieldJob()
     if (ClimateSnapshotStatusDelay >= 0.0)
     {
         LandClimateStatus = bClimateFromSim
-            ? FString::Printf(TEXT("Snapshot: the sim's climate, captured %.1f s after the request; kept for this seed."), ClimateSnapshotStatusDelay)
+            ? (bClimateFromDisk ? FString(TEXT("Snapshot: the sim's climate, from the disk cache (stage P1k); kept for this seed."))
+                : FString::Printf(TEXT("Snapshot: the sim's climate, captured %.1f s after the request; kept for this seed."), ClimateSnapshotStatusDelay))
             : FString(TEXT("Provisional model: the sim's snapshot had no precipitation."));
         UE_LOG(LogVoxelPlanets, Log, TEXT("[Planet] %s: %s"), *GetName(), *LandClimateStatus);
         ClimateSnapshotStatusDelay = -1.0;
@@ -1387,6 +1535,9 @@ void APlanetActor::ConfigureAtmosphere(double PlanetRadius, double OceanRadius, 
 #if WITH_EDITOR
     AtmosphereActor->SetIsTemporarilyHiddenInEditor(false);
 #endif
+    // Stage P1k: the host's properties before the generation that follows (the first tick's, or
+    // the one below), so it generates once with them.
+    OnAtmosphereConfigured.Broadcast(this, AtmosphereActor, !bConfigured || bChanged);
     if (bConfigured && bChanged)
         AtmosphereActor->Generate();
     LastAtmosphereSeed = Seed;

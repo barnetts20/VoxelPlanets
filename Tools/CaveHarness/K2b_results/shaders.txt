@@ -1,0 +1,6 @@
+Shaders, 2026-10-31 (Tools/ShaderCheck/shader_check.sh over both plugins, glslang only: DXC not run here)
+  VoxelTerrestrialMesher (SampleCS, LandDebugCS), VoxelDensityGPU (MainCS): fails=0
+Scratch: Tools/CaveHarness/gpu/test_field.hlsl through glslangValidator: OpTypeArray 0
+CPU sampler: VoxelTerrestrialDensity.cpp's FVoxelLandSamplerCPU block with the field, compiled as C++
+  (g++ -std=c++20 -Wall -Wextra -Wshadow -Wfloat-conversion -Wdouble-promotion): no warnings
+  (VoxelCaveSampleDF, VoxelCaveDistance, VoxelCaveBoxMayHold, VoxelCaveCarve instantiated)

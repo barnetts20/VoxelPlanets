@@ -15,12 +15,10 @@
 // above PlanetRadius (FVoxelTerrestrialDensity::LandHeightAt); the continent, mountain and detail
 // octave layers are empty (DetailOctaves 0) and the octave table holds the warp's.
 //
-// K1: with VOXEL_DENSITY_CAVES 1 (the mesher and the density check define it, after including
+// With VOXEL_DENSITY_CAVES 1 (the mesher and the density check define it, after including
 // VoxelCaveParameters.ush, VoxelLandCaves.ush and VoxelLandCaveCarve.ush) the land mode carves the
-// caves (VoxelCaveDistanceDF) with VoxelCaveCarve, in cm: the mesher from its bricks' gathered
-// lists (VoxelSampleDensityBrickDF, VOXEL_CAVE_STORED), the density check one gather a point
-// (VoxelSampleDensityDF). Other includers (the ocean pages' terrain depth) leave it undefined: no
-// caves.
+// caves (VoxelCaveDistanceDF, evaluated per sample) with VoxelCaveCarve, in cm. Other includers
+// (the ocean pages' terrain depth) leave it undefined: no caves.
 //
 //   StructuredBuffer<FVoxelOctave> Octaves;      continent, mountain, detail, then the land warp's octaves
 //                                                (the warp's alone in land mode)
@@ -34,6 +32,13 @@
 #define VOXEL_DENSITY_SAMPLE_USH
 
 #include "VoxelLandAccess.ush"
+// WM2: the coarse water map and the coasts' shaping (the map's file has no guard of its own: its
+// functions are each host struct's on the CPU).
+#ifndef VOXEL_LAND_WATER_MAP_INCLUDED
+#define VOXEL_LAND_WATER_MAP_INCLUDED
+#include "VoxelLandWaterMap.ush"
+#endif
+#include "VoxelLandCoastShape.ush"
 
 // Sum of one layer's octaves before normalisation, and its gradient (per cm; plain layers
 // only, for the land warp's Jacobian). SP is the point on the planet sphere.
@@ -180,7 +185,8 @@ VOXEL_FUNC FVoxelLandWarp VoxelLandWarpDF(VOXEL_LAND_ARGS_DECL float2 SPX, float
 // amplitude (VoxelLandDetailDF: the detail set's B-splines), and the hills' and the peaks' at
 // their amplitudes (VoxelLandHills.ush, VoxelLandPeaks.ush; their change, like the detail's, is
 // left to differences). The carve scales all of those but the detail's (CarveScale) and adds its
-// own (CarveGradient). The gullies'
+// own (CarveGradient). WM2: the coasts' shaping comes last (Coast, in Height), and scales the
+// whole surface's gradient (ShapeScale) and adds its own (ShapeGradient). The gullies'
 // gradient is not given:
 // its analytic form leaves out terms of the same size as it keeps (the steering's turn, the
 // octaves' slope-dependent depths), so the material takes it, and the change of the detail's
@@ -210,6 +216,14 @@ struct FVoxelLandHeight
     float Carve;            // m: the rivers' and lakes' carve of Bake + Hills + Peaks + Gully (R2)
     float CarveScale;       // bGradient: d (that sum carved) / d (that sum)
     float3 CarveGradient;   // bGradient: the carve's own gradient (m/m at LP, tangent)
+    // WM2 (VoxelLandCoastShape.ush): the coasts' shaping of the whole surface (every term above,
+    // the detail too): Height includes Coast; a gradient of the surface is scaled by ShapeScale
+    // and ShapeGradient added (bGradient).
+    float Coast;            // m
+    float ShapeScale;
+    float3 ShapeGradient;
+    uint WaterBody;         // the map's body there (0: none; VoxelLandCoastShape.ush)
+    float WaterLevel;       // its level (m about sea level)
 };
 
 VOXEL_FUNC FVoxelLandHeight VoxelLandHeightDF(VOXEL_LAND_ARGS_DECL float2 LPX, float2 LPY, float2 LPZ, float Footprint, bool bGradient)
@@ -229,6 +243,11 @@ VOXEL_FUNC FVoxelLandHeight VoxelLandHeightDF(VOXEL_LAND_ARGS_DECL float2 LPX, f
     Total = VoxelDFAdd(Total, VoxelDFMulFloat(float2(Land.Peaks, 0.0f), 100.0f));
     Total = VoxelDFAdd(Total, VoxelDFMulFloat(float2(Land.Gully, 0.0f), 100.0f));
     Total = VoxelDFAdd(Total, VoxelDFMulFloat(float2(Land.Carve, 0.0f), 100.0f));
+    // WM2: the coasts' shaping, last (nothing added after it moves the coastline).
+    const float SurfaceM = Land.Bake + Land.Hills + Land.Peaks + Land.Gully + Land.Carve + Detail.Unit * DetailAmplitude * 0.01f;
+    const FVoxelLandCoastShape Coast = VoxelLandCoastShapeAt(VOXEL_LAND_ARGS LPX, LPY, LPZ, Warp.QX, Warp.QY, Warp.QZ, Warp.DWX, Warp.DWY, Warp.DWZ,
+        SurfaceM, bGradient);
+    Total = VoxelDFAdd(Total, VoxelDFMulFloat(float2(Coast.Delta, 0.0f), 100.0f));
 
     FVoxelLandHeight Out;
     Out.Height = Total;
@@ -255,6 +274,11 @@ VOXEL_FUNC FVoxelLandHeight VoxelLandHeightDF(VOXEL_LAND_ARGS_DECL float2 LPX, f
     Out.Carve = Land.Carve;
     Out.CarveScale = Land.CarveScale;
     Out.CarveGradient = Land.CarveGradient;
+    Out.Coast = Coast.Delta;
+    Out.ShapeScale = Coast.Scale;
+    Out.ShapeGradient = Coast.Gradient;
+    Out.WaterBody = Coast.bRiver ? 0u : Coast.Body;
+    Out.WaterLevel = Coast.Level;
     return Out;
 }
 
@@ -290,8 +314,8 @@ VOXEL_FUNC FVoxelLandDifferenced VoxelLandDifferencedDF(VOXEL_LAND_ARGS_DECL flo
 
 // Density (negative = solid, cm) at lattice point Index (half finest cells from the root
 // centre), with octaves finer than Footprint (cm) left out, and the caves where
-// VOXEL_DENSITY_CAVES (CaveBrick: the mesher's brick, VOXEL_CAVE_NO_BRICK otherwise). Edits are
-// not included.
+// VOXEL_DENSITY_CAVES (CaveBrick: the mesher's brick, VOXEL_CAVE_NO_BRICK otherwise; unused since
+// K2b). Edits are not included.
 VOXEL_FUNC float VoxelSampleDensityAtDF(VOXEL_LAND_ARGS_DECL int IndexX, int IndexY, int IndexZ, float Footprint, uint CaveBrick)
 {
     const float2 PX = VoxelDFMul(VoxelDFFromInt(IndexX), HalfFinest);
@@ -349,7 +373,7 @@ VOXEL_FUNC float VoxelSampleDensityAtDF(VOXEL_LAND_ARGS_DECL int IndexX, int Ind
     const float2 Surface = VoxelDFSub(Radius, VoxelDFAdd(PlanetRadius, Height));
     float Density = Surface.x + Surface.y;
 #if defined(VOXEL_DENSITY_CAVES) && VOXEL_DENSITY_CAVES
-    // The caves (K1): the land's height and the bake's in m about sea level (the sea-level sphere
+    // The caves: the land's height and the bake's in m about sea level (the sea-level sphere
     // is PlanetRadius plus LandHeightOffset).
     if (bLand && CaveOn != 0u)
     {
@@ -362,14 +386,13 @@ VOXEL_FUNC float VoxelSampleDensityAtDF(VOXEL_LAND_ARGS_DECL int IndexX, int Ind
     return Density;
 }
 
-// The density with the caves one gather a point (the density check; VoxelSampleDensityAtDF).
+// The density with the caves (the density check; VoxelSampleDensityAtDF).
 VOXEL_FUNC float VoxelSampleDensityDF(VOXEL_LAND_ARGS_DECL int IndexX, int IndexY, int IndexZ, float Footprint)
 {
     return VoxelSampleDensityAtDF(VOXEL_LAND_ARGS IndexX, IndexY, IndexZ, Footprint, 0xFFFFFFFFu);
 }
 
-// The density for the mesher's brick Brick: the caves from the lists its gather pass left
-// (VOXEL_CAVE_STORED; VoxelSampleDensityAtDF).
+// The density for the mesher's brick Brick (VoxelSampleDensityAtDF; the brick is unused since K2b).
 VOXEL_FUNC float VoxelSampleDensityBrickDF(VOXEL_LAND_ARGS_DECL int IndexX, int IndexY, int IndexZ, float Footprint, uint Brick)
 {
     return VoxelSampleDensityAtDF(VOXEL_LAND_ARGS IndexX, IndexY, IndexZ, Footprint, Brick);

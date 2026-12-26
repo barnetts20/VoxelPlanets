@@ -1,0 +1,62 @@
+detail layer from the generated set: 4 scales from 20000 m (texel 312.50 m), A mean 0.5158 std 0.1066, bound 3.58; hard 11.45 soft 13.68 texels
+rivers from 200 km^2 (the GPU build, 1 build): 45660 segments, 10021 chains, 962 mouths, 270 lake inlets, 222 outlets; 98398 entries (max 41 a tile, overflow 0)
+planet n512: R 1000 km, N 512, cell 3068 m, lambda0 6136 m, 12 gully octaves, gully reach 0 m, heights -7629..8737 m, lattice finest 102 cm; hills 150 m, 8 octaves; peaks 1.00, spacing 6000 m (texel 93.8 m, set relief 2643 m), relief up to 5782 m
+WM1 map: 734 lakes, 1041347 sea cells, 1164 lake cells, 61822 land cells near a body
+water map: F_c 20 m; beach k 0.30, cliff from relief 150 m or slope 0.15, least slope 0.010, band 250 m (cliff 40 m), water k 1.00, clamp 60 m, g_min 0.0040
+sealow       627 candidate cells
+seacliff     398 candidate cells
+seaflat      276 candidate cells
+lakeshallow  161 candidate cells
+lakedeep     148 candidate cells
+lakeoutlet   231 candidate cells
+site sealow       at (0.78699, -0.41533, -0.45622)
+site sealow       at (-0.54816, 0.68689, -0.47719)
+site seacliff     at (0.80246, 0.48183, 0.35199)
+site seacliff     at (0.32659, 0.64770, 0.68835)
+site seaflat      at (0.97742, -0.17201, -0.12276)
+site seaflat      at (0.09625, 0.79698, 0.59629)
+site lakeshallow  at (0.79366, 0.02921, -0.60766)
+site lakeshallow  at (0.81758, 0.48248, -0.31430)
+site lakedeep     at (0.80382, -0.26460, -0.53279)
+site lakedeep     at (-0.98490, 0.04687, -0.16664)
+site lakeoutlet   at (0.76493, -0.11017, -0.63462)
+site lakeoutlet   at (-0.95481, -0.28443, -0.08624)
+rings: 1600 m windows, pixels 8 m; missing / extra water against a perfect surface over each cell size's terrain (% of that water)
+site           cell | W9b missing / extra      | WM3 missing / extra     
+sealow          16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 17240 px)
+sealow          64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 17343 px)
+sealow         256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 16110 px)
+sealow          16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 29290 px)
+sealow          64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 29367 px)
+sealow         256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 30837 px)
+seacliff        16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 18266 px)
+seacliff        64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 18419 px)
+seacliff       256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 18282 px)
+seacliff        16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 21995 px)
+seacliff        64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 21995 px)
+seacliff       256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 21956 px)
+seaflat         16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 25087 px)
+seaflat         64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 25117 px)
+seaflat        256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 25867 px)
+seaflat         16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 33762 px)
+seaflat         64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 33888 px)
+seaflat        256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 35918 px)
+lakeshallow     16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 26645 px)
+lakeshallow     64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 26861 px)
+lakeshallow    256m |     17.59% /      0.00% |      0.00% /      0.00%  (water 27878 px)
+lakeshallow     16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 12329 px)
+lakeshallow     64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 12406 px)
+lakeshallow    256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 12182 px)
+lakedeep        16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 15322 px)
+lakedeep        64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 15366 px)
+lakedeep       256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 14641 px)
+lakedeep        16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 17727 px)
+lakedeep        64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 17747 px)
+lakedeep       256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 17203 px)
+lakeoutlet      16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 17924 px)
+lakeoutlet      64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 18074 px)
+lakeoutlet     256m |      0.00% /      0.00% |      0.00% /      0.00%  (water 17253 px)
+lakeoutlet      16m |      0.00% /      0.00% |      0.00% /      0.00%  (water 9881 px)
+lakeoutlet      64m |      0.00% /      0.00% |      0.00% /      0.00%  (water 10100 px)
+lakeoutlet     256m |      1.18% /      0.00% |      0.00% /      0.00%  (water 8443 px)
+

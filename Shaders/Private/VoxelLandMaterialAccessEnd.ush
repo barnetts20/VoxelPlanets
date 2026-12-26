@@ -68,6 +68,10 @@
 #undef LandRiverMinLog2Area
 #undef LandLakeShoreBand
 #undef LandHasWater
+#undef LandHasWaterMap
+#undef LandWaterShapeA
+#undef LandWaterShapeB
+#undef LandWaterShelf
 #undef LandRiverMeander
 #undef LandRiverFalls
 #undef LandDetailTexelsPerCell

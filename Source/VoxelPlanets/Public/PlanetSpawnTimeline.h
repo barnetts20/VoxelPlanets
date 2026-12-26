@@ -59,6 +59,30 @@ struct VOXELPLANETS_API FPlanetSpawnTimeline
     /** The planet's tick time while the build runs (the longest is the spawn's worst hitch on
      *  the game thread from the planet itself). */
     void NoteTick(double Seconds);
+
+    /** Stage P1k: THE BUILD'S LONG FRAMES. The planet's tick is one of several things a build
+     *  spends a frame on: its ocean's tick and its terrain's (their first ticks set up their
+     *  pages, rings and bricks), the terrain's land material at the end of the actors' tick.
+     *  Each notes its part of the frame (FPlanetSpawnPart) and the steps inside it
+     *  (FPlanetSpawnStep, and every ESpent). A frame of the build longer than
+     *  voxel.Planet.SpawnHitchMs is logged as one line when the next frame's first note comes:
+     *  its length, the parts, its longest steps, and the rest (other actors, the render thread's
+     *  wait, the editor). Measurement only. */
+    enum class EPart : uint8
+    {
+        Planet,           // APlanetActor::Tick
+        Ocean,            // AOceanSphereActor::Tick
+        Terrain,          // APlanetTerrainActor::Tick (the bricks)
+        TerrainMaterial,  // APlanetTerrainActor::OnWorldPostActorTick (the land material and its cache)
+        Num
+    };
+    void NotePart(EPart What, double Seconds);
+    void NoteStep(const TCHAR* Name, double Seconds);
+
+    /** The timeline of the build the game thread is in now (set by FPlanetSpawnPart while a
+     *  build's planet, ocean or terrain ticks), for FPlanetSpawnStep anywhere under them. Null
+     *  outside a build. Game thread only. */
+    static FPlanetSpawnTimeline* Current();
     void SetBakeSource(const TCHAR* InSource) { BakeSource = InSource; }
     void SetClimateOutcome(const FString& InOutcome) { ClimateOutcome = InOutcome; }
     /** Seconds since the start (0 when not running). */
@@ -78,5 +102,52 @@ private:
     double LongestTick = 0.0;
     double TickSum = 0.0;
 
+    // Stage P1k: the frame being noted (GFrameCounter), its parts and steps, and the build's
+    // long frames so far.
+    uint64 NotedFrame = 0;
+    double PartSeconds[(int32)EPart::Num] = {};
+    TArray<TPair<const TCHAR*, double>, TInlineAllocator<24>> Steps;
+    int32 LongFrames = 0;
+    double LongestFrame = 0.0;
+    /** Closes the noted frame when the game thread is past it (logged when it was long). */
+    void RollFrame();
+
+    friend struct FPlanetSpawnPart;
+    static FPlanetSpawnTimeline* CurrentTimeline;
+
     void Clear();
+};
+
+/** Stage P1k: a part of a build's frame (the planet's, its ocean's or its terrain's tick): its
+ *  time noted, and its timeline current for the steps under it. A null timeline (no build
+ *  running) makes none current. */
+struct VOXELPLANETS_API FPlanetSpawnPart
+{
+    FPlanetSpawnPart(FPlanetSpawnTimeline* InTimeline, FPlanetSpawnTimeline::EPart InWhat);
+    ~FPlanetSpawnPart();
+
+    FPlanetSpawnPart(const FPlanetSpawnPart&) = delete;
+    FPlanetSpawnPart& operator=(const FPlanetSpawnPart&) = delete;
+
+private:
+    FPlanetSpawnTimeline* Timeline;
+    FPlanetSpawnTimeline* Previous;
+    FPlanetSpawnTimeline::EPart What;
+    double Start;
+};
+
+/** Stage P1k: a step's game-thread time, noted in the current build's timeline (none outside
+ *  one). Name: a string literal (steps are summed by its address). */
+struct VOXELPLANETS_API FPlanetSpawnStep
+{
+    explicit FPlanetSpawnStep(const TCHAR* InName);
+    ~FPlanetSpawnStep();
+
+    FPlanetSpawnStep(const FPlanetSpawnStep&) = delete;
+    FPlanetSpawnStep& operator=(const FPlanetSpawnStep&) = delete;
+
+private:
+    FPlanetSpawnTimeline* Timeline;
+    const TCHAR* Name;
+    double Start;
 };

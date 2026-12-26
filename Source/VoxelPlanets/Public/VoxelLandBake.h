@@ -31,6 +31,18 @@ struct FVoxelLandLake
     float AreaKm2 = 0.0f;
 };
 
+/** What the coarse water map says at a point (FVoxelLandBake::SampleWaterMap; WM1,
+ *  VoxelLandWaterMap.ush). */
+struct FVoxelLandWaterMapSample
+{
+    uint32 Body = 0;          // 0 none, 1 the sea, 2 + k kept lake k (FVoxelLandBake::Lakes)
+    float Level = 0.0f;       // the body's level (m about sea level)
+    float Distance = 0.0f;    // m to the body's cell boundary: plus inside, minus outside (minus the reach for none)
+    float Inside = 0.0f;      // m into the body's cells (the bilinear of their depths, 0 outside)
+    float Weight = 0.0f;      // the bilinear weight of the four cells that are the body's
+    FVector3f Gradient = FVector3f::ZeroVector;   // the distance's (per m, tangent, into the body)
+};
+
 /** One planet's bake. Immutable once made; shared by the density on any thread. */
 struct VOXELPLANETS_API FVoxelLandBake
 {
@@ -136,6 +148,19 @@ struct VOXELPLANETS_API FVoxelLandBake
     /** The kept lakes, by Cell. */
     TArray<FVoxelLandLake> Lakes;
 
+    /** WM1 (Design/WaterMap.md section 1): the coarse water map, per cell (VoxelLandWaterMap.ush:
+     *  the body in the low 16 bits, none, the sea or a kept lake; the signed distance to that
+     *  body's cell boundary in the high 16, within VOXEL_LAND_WATER_MAP_REACH_CELLS cells), and
+     *  the bodies' levels (m; [0] none and [1] the sea at 0, [2 + k] kept lake k's). Derived from
+     *  Height, the sea bit, Water and Lakes whenever a bake is ready (BuildWaterMap), not cached;
+     *  empty before. Read at the sampling warp's point, as the lakes are. */
+    TArray<uint32> WaterMap;
+    TArray<float> WaterBodyLevel;
+    /** What BuildWaterMap found (for the log). */
+    int32 WaterMapLakes = 0;
+    int32 WaterMapNearCells = 0;
+    double WaterMapSeconds = 0.0;
+
     /** tan(pi s_i / 4) for the cell centres along a face axis (i from -Pad), as double-float
      *  pairs: the sampler's exact fractions. */
     TArray<FVector2f> TanTable;
@@ -168,6 +193,18 @@ struct VOXELPLANETS_API FVoxelLandBake
      *  SeaMinShare of the below-sea cells (or the largest region); an apron cell takes the bit of
      *  the interior cell holding its centre. About 0.1 s at N 1024. */
     void BuildSeaConnected();
+
+    /** Fills WaterMap and WaterBodyLevel (WM1, VoxelLandWaterMap.h) from Height, the sea bit (so
+     *  after BuildSeaConnected), Water and Lakes (any thread): the bodies, and the distances by
+     *  propagating the nearest boundary points through each body's cells and the land around them.
+     *  A fraction of a second at N 512 (Tools/LandWaterHarness/watermap_check.cpp: 0.3 s on one
+     *  thread). */
+    void BuildWaterMap();
+
+    /** The coarse water map at a point of the bake's frame (the sampling warp's point; any length,
+     *  not 0): its body, level, distance (VoxelLandWaterMapAt, the shaders' code). No body where
+     *  the map is empty. Any thread. */
+    FVoxelLandWaterMapSample SampleWaterMap(const FVector& BakePoint) const;
 
     /** The province value (0..1) above which Coverage (0..1) of the land lies, each level's
      *  cells spread evenly over its half-step either side (continuous in Coverage within the
@@ -387,6 +424,15 @@ public:
     /** Stage P1a: where the bake came from (the disk cache, the GPU bake and solve, the CPU). */
     const TCHAR* GetSource() const { return Source; }
 
+    /** Stage P1m (D-310): a background bake (play goes on meanwhile) keeps its GPU work to the
+     *  build budget (voxel.Planet.BuildGpuMs, VoxelBuildBudget): smaller plate chunks, the solve's
+     *  steps and loops scaled, the routing by loops rather than recorded in one frame, and frames
+     *  without a dispatch while an overspend is paid back. Set before Tick, every frame if it may
+     *  change (the plate chunks and the routing's mode are chosen when the GPU bake starts; the
+     *  rest follows each frame). A foreground bake (the default) runs as fast as the GPU goes. */
+    void SetBudgeted(bool bInBudgeted) { bBudgeted = bInBudgeted; }
+    bool IsBudgeted() const { return bBudgeted; }
+
 private:
     enum class EState : uint8
     {
@@ -420,7 +466,40 @@ private:
     TFuture<TSharedPtr<FVoxelLandBake, ESPMode::ThreadSafe>> Pending;
     TSharedPtr<const FVoxelLandBake, ESPMode::ThreadSafe> Result;
     const TCHAR* Source = TEXT("");
+    bool bBudgeted = false;
 };
+
+/**
+ * Stage P1m (D-310; SHIPS_PLANETS.md §3.1 layer 3): bakes prepared ahead of their planet's actor.
+ *
+ * A host that knows which planets will be needed (Unified Universe: the planets ahead of the camera)
+ * asks for their bakes before it makes the actors. Each is an FVoxelLandBaker run in the background
+ * (budgeted), one at a time, the first asked this frame first; a finished one is kept in memory for
+ * its planet (and saved to the disk cache, as any eroded bake). A planet whose bake key matches takes
+ * the baker as it stands, finished or not (APlanetActor::TickLandBake), so no bake runs twice.
+ * Game thread.
+ */
+namespace VoxelLand
+{
+    /** Starts (or keeps) preparing the bake for these settings at this sea radius (a planet's actor
+     *  scale). Ask every frame while it's wanted, most wanted first. Returns the bake's key. */
+    VOXELPLANETS_API uint32 PrepareBake(const FVoxelTerrestrialSettings& Settings, double SeaRadius);
+
+    /** Once a frame (more calls in a frame do nothing): advances the most wanted unfinished bake;
+     *  drops unfinished ones not asked for in voxel.Land.PrepareKeepSeconds, and finished ones past
+     *  voxel.Land.PreparedBakes (the oldest first). */
+    VOXELPLANETS_API void TickPreparedBakes();
+
+    /** A planet's: the prepared baker for its bake key, taken (the planet ticks it from here on);
+     *  null if none was prepared. */
+    VOXELPLANETS_API TSharedPtr<FVoxelLandBaker> TakePreparedBaker(uint32 Key);
+
+    /** 0..1 for a prepared bake still held; -1 if none is. */
+    VOXELPLANETS_API float PreparedBakeProgress(uint32 Key);
+
+    /** Drops every prepared bake (a world ends). */
+    VOXELPLANETS_API void ReleasePreparedBakes();
+}
 
 namespace VoxelLand
 {

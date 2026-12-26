@@ -111,6 +111,12 @@ struct VOXELPLANETS_API FVoxelPlanetClimate
     float Vegetation = 0.0f;
 };
 
+class APlanetActor;
+class ASeededAtmosphereActor;
+
+/** Stage P1k: APlanetActor::OnAtmosphereConfigured. */
+DECLARE_MULTICAST_DELEGATE_ThreeParams(FOnPlanetAtmosphereConfigured, APlanetActor* /*Planet*/, ASeededAtmosphereActor* /*Atmosphere*/, bool /*bWillGenerate*/);
+
 /** Top-level planet actor that spawns and coordinates terrain, ocean, atmosphere and
  *  gravity child actors. Stage A1: the atmosphere (CloudAtmosphere's seeded actor) is a child
  *  again, generated from the planet's seed, aimed at the star the star system pushes, and the
@@ -313,6 +319,18 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Planet")
     ASeededAtmosphereActor* GetAtmosphereActor() const { return AtmosphereActor; }
 
+    /** Stage P1k: THE ATMOSPHERE CONFIGURED (its seed, model and floor set), each time; on its
+     *  first configuration before its first generation, which its first tick makes. A host that
+     *  sets the atmosphere's own properties (and its locks) does it here, so the atmosphere is
+     *  generated once with them, instead of generated, then generated again (its sim restarted)
+     *  a frame later. bWillGenerate: a generation follows (the first tick's, or the planet's for
+     *  a changed seed or model); else the host's change takes a Generate of its own. */
+    FOnPlanetAtmosphereConfigured OnAtmosphereConfigured;
+
+    /** Stage P1k: the build's timeline while one runs (else null), for the planet's children
+     *  to note their part of a build's frames (FPlanetSpawnPart). */
+    FPlanetSpawnTimeline* GetRunningSpawnTimeline() { return SpawnTimeline.IsRunning() ? &SpawnTimeline : nullptr; }
+
     /** Stage A12: the seed the ocean draws from (OceanSeed, or the terrain's for -1). */
     UFUNCTION(BlueprintPure, Category = "Planet|Ocean|Seeding")
     int32 GetOceanSeed() const;
@@ -427,6 +445,14 @@ public:
      *  bEnableOcean/Gravity feature flags. */
     void SetDormant(bool bDormant);
 
+    /** Stage P1m (Unified Universe D-310): build in the background (play goes on meanwhile: a
+     *  planet built ahead of the camera in flight) or in the foreground (the player waits on it: the
+     *  default). A background build keeps its bake's GPU work to the build budget
+     *  (voxel.Planet.BuildGpuMs); a foreground one runs as fast as the GPU goes. May change during
+     *  a build (the player arrives before it's done: foreground from then on). */
+    void SetBuildInBackground(bool bInBackground) { bBuildInBackground = bInBackground; }
+    bool IsBuildingInBackground() const { return bBuildInBackground; }
+
 #if WITH_EDITOR
     virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
     virtual void PostEditMove(bool bFinished) override;
@@ -491,6 +517,10 @@ private:
     uint32 ClimateCaptureKey = 0;
     EVoxelPlanetClimateCapture ClimateCaptureState = EVoxelPlanetClimateCapture::None;
     double ClimateCaptureStart = 0.0;
+    /** Stage P1k: the capture's key on disk (the capture's key with the atmosphere's sim
+     *  settings; 0: none), and whether the snapshot held came from there. */
+    uint32 ClimateDiskKey = 0;
+    bool bClimateFromDisk = false;
     /** The wait's clocks: when the sim last stepped (and its step count then), and since when
      *  another planet has driven it (0: not). */
     double ClimateProgressTime = 0.0;
@@ -599,6 +629,9 @@ private:
 
     /** The terrestrial bake being made for the current settings (null when none is needed). */
     TSharedPtr<FVoxelLandBaker> LandBaker;
+
+    /** Stage P1m: SetBuildInBackground's. */
+    bool bBuildInBackground = false;
 
     /** Stage P1a: the current build's timeline (measurement only: logged once per build, with
      *  Insights bookmarks), and its per-tick milestones after Initialize (the terrain's first

@@ -2,7 +2,8 @@
 // the density's land chain (VoxelLandHeightDF) band-limited to Footprint, its height about sea
 // level, and its gradient: the bake's, the detail's, the hills' and the peaks' exact gradients,
 // plus the gullies' (and the detail's, the hills' and the peaks' amplitudes') forward difference over Step (cm),
-// all but the detail's through the rivers' and lakes' carve (its slope, and its own gradient: R2). For the compute writer
+// all but the detail's through the rivers' and lakes' carve (its slope, and its own gradient: R2),
+// then all through the coasts' shaping (WM2: its slope and its own gradient). For the compute writer
 // (VoxelLandCacheWrite.usf) and the harness.
 //
 // Shared subset (VoxelShaderCompat.h). Include after VoxelDensitySample.ush.
@@ -40,6 +41,8 @@ VOXEL_FUNC FVoxelLandCacheSurface VoxelLandCacheSurfaceAt(VOXEL_LAND_ARGS_DECL f
     Out.Height = (AboveBase.x + AboveBase.y) * 0.01f;
     Out.Gradient = (H.BakeGradient + H.HillGradient + H.PeakGradient + T1 * D1 + T2 * D2) * H.CarveScale + H.CarveGradient
         + (H.DetailGradient - Up * dot(H.DetailGradient, Up)) + T1 * E1 + T2 * E2;
+    // WM2: the coasts' shaping of the whole surface.
+    Out.Gradient = Out.Gradient * H.ShapeScale + H.ShapeGradient;
     Out.Flow = H.Flow;
     Out.Warped = H.Warped;
     return Out;

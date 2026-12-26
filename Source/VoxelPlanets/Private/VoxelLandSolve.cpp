@@ -305,6 +305,10 @@ struct VoxelLandSolve::FJob::FImpl
     int32 AParity = 0;
     int32 LoopIterations = 0;
     int32 StepsDispatched = 0;
+    // Stage P1m: this Tick's share of the per-frame work (FJob::WorkScale), and whether work sized
+    // by it was recorded.
+    float WorkScale = 1.0f;
+    bool bScaledWork = false;
     bool bSolved = false;          // the solve ran (its receivers start the routing's fills: S1)
     uint32 SolvedSlots = 0;        // the solve's domain (S1: land outside it starts the fills from INF)
     bool bRouteByLoops = false;    // the routing recorded ahead didn't settle: by loops
@@ -664,7 +668,10 @@ struct VoxelLandSolve::FJob::FImpl
             return true;
         }
         if (Pending.Num() >= VLS::MaxPending) return false;
-        int32 K = (int32)FMath::Clamp<int64>(S.IterationCellsPerFrame / FMath::Max<int64>(NumSlots, 1), VLS::MinIterationsPerFrame, VLS::MaxIterationsPerFrame);
+        // Stage P1m: a background build's share of the budget (at least the minimum a frame).
+        const int64 IterationCells = FMath::Max<int64>((int64)((double)S.IterationCellsPerFrame * (double)WorkScale), 1);
+        int32 K = (int32)FMath::Clamp<int64>(IterationCells / FMath::Max<int64>(NumSlots, 1), VLS::MinIterationsPerFrame, VLS::MaxIterationsPerFrame);
+        bScaledWork = true;
         if (bTiled)
             K = FMath::Clamp(K / 2, VLS::MinIterationsPerFrame, 64);
         for (int32 k = 0; k < K; k++)
@@ -953,11 +960,17 @@ VoxelLandSolve::FJob::FJob(FSettings InSettings)
 
 VoxelLandSolve::FJob::~FJob() = default;
 
+bool VoxelLandSolve::FJob::DidScaledWork() const
+{
+    return Impl.IsValid() && Impl->bScaledWork;
+}
+
 void VoxelLandSolve::FJob::Tick(FRHICommandListImmediate& RHICmdList, const FPlateFields& Fields)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLandSolve::FJob::Tick);
     using EPhase = FImpl::EPhase;
     FImpl& I = *Impl;
+    I.bScaledWork = false;
     if (Status.load(std::memory_order_acquire) != 0) return;
     if (!AreShadersReady() || !Fields.Height.IsValid() || !Fields.Up.IsValid() || !Fields.Crust.IsValid() || !Fields.Attr.IsValid()
         || !Fields.Form.IsValid())
@@ -969,6 +982,7 @@ void VoxelLandSolve::FJob::Tick(FRHICommandListImmediate& RHICmdList, const FPla
     if (I.Phase == EPhase::Start)
         I.PhaseStart = FPlatformTime::Seconds();
     I.PhaseFrames++;
+    I.WorkScale = FMath::Clamp(WorkScale.load(std::memory_order_relaxed), 1.0e-4f, 1.0f);
 
     FRDGBuilder GraphBuilder(RHICmdList);
     bool bFailed = false;
@@ -1099,7 +1113,10 @@ void VoxelLandSolve::FJob::Tick(FRHICommandListImmediate& RHICmdList, const FPla
                 }
                 // The slope cap (T3g) adds about a third to a step's passes.
                 const int64 StepCost = S.ChannelCells > 0.0f ? (int64)I.NumSlots * 4 / 3 : (int64)I.NumSlots;
-                const int32 Steps = FMath::Min((int32)FMath::Clamp<int64>(S.StepCellsPerFrame / FMath::Max<int64>(StepCost, 1), 1, VLS::MaxStepsPerFrame), Left);
+                // Stage P1m: a background build's share of the budget (one step a frame at least).
+                const int64 StepCells = FMath::Max<int64>((int64)((double)S.StepCellsPerFrame * (double)I.WorkScale), 1);
+                const int32 Steps = FMath::Min((int32)FMath::Clamp<int64>(StepCells / FMath::Max<int64>(StepCost, 1), 1, VLS::MaxStepsPerFrame), Left);
+                I.bScaledWork = true;
                 for (int32 s = 0; s < Steps; s++)
                     I.Step(GraphBuilder, F);
                 I.StepsDispatched += Steps;

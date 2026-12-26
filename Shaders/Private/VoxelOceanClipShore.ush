@@ -11,22 +11,29 @@
 #ifndef VOXEL_OCEAN_CLIP_SHORE_USH
 #define VOXEL_OCEAN_CLIP_SHORE_USH
 
-// A texel's static layer: four float4 (VoxelOceanClipStatic.usf), slices 4 Slot to 4 Slot + 3.
+// A texel's static layer: VOXEL_OCEAN_CLIP_STATIC_SLICES float4 (VoxelOceanClipStatic.usf), slices
+// SLICES x Slot onward.
 struct FVoxelOceanClipStatic
 {
-    float4 S0;      // depth (cm), the bed's slope, the bed's depth (cm), the shore field's distance
+    float4 S0;      // the depth the waves feel (cm; under the water's level), the bed's slope, the
+                    // terrain's own depth (cm; under the sea sphere), the shore field's distance
     float4 S1;      // the shore field's direction (the tangent frame's), the bed's rise (likewise)
     float4 S2;      // the shore field's slope, the coastal field's A, B and cover
     float4 S3;      // A's gradient, B's (the tangent frame's)
+    float4 S4;      // stage W9b: the water's level (cm over the sea sphere: a kept lake's within a
+                    // bake cell of it, else 0), the lake's weight there (VoxelLandLakeAt: water where
+                    // it is at least 0.5), the calm of the long bands and of band 2 (0: the open sea's)
 };
 
 FVoxelOceanClipStatic VoxelOceanClipStaticAt(Texture2DArray<float4> Static, int2 S, int Slot)
 {
+    const int Base = VOXEL_OCEAN_CLIP_STATIC_SLICES * Slot;
     FVoxelOceanClipStatic O;
-    O.S0 = Static.Load(int4(S, 4 * Slot, 0));
-    O.S1 = Static.Load(int4(S, 4 * Slot + 1, 0));
-    O.S2 = Static.Load(int4(S, 4 * Slot + 2, 0));
-    O.S3 = Static.Load(int4(S, 4 * Slot + 3, 0));
+    O.S0 = Static.Load(int4(S, Base, 0));
+    O.S1 = Static.Load(int4(S, Base + 1, 0));
+    O.S2 = Static.Load(int4(S, Base + 2, 0));
+    O.S3 = Static.Load(int4(S, Base + 3, 0));
+    O.S4 = Static.Load(int4(S, Base + 4, 0));
     return O;
 }
 
@@ -48,7 +55,61 @@ FVoxelOceanClipStatic VoxelOceanClipStaticBilinear(Texture2DArray<float4> Static
     O.S1 = lerp(lerp(A.S1, Bx.S1, T.x), lerp(By.S1, C.S1, T.x), T.y);
     O.S2 = lerp(lerp(A.S2, Bx.S2, T.x), lerp(By.S2, C.S2, T.x), T.y);
     O.S3 = lerp(lerp(A.S3, Bx.S3, T.x), lerp(By.S3, C.S3, T.x), T.y);
+    O.S4 = lerp(lerp(A.S4, Bx.S4, T.x), lerp(By.S4, C.S4, T.x), T.y);
     return O;
+}
+
+// Stage W9a: the terrain's own depth alone (S0.z: cm, positive under the sea) between the texels,
+// bilinear, for the own pass's coverage (VoxelOceanSurfacePass.usf, VoxelOceanCoverTruthAt). An
+// inland basin's (exactly -1e6, VOXEL_OCEAN_BASIN_DEPTH) reads as land 5 m above the sea, so its
+// blend with a neighbour stays a shore instead of land everywhere but the neighbour's own corner.
+float VoxelOceanClipStaticLandAt(Texture2DArray<float4> Static, int2 S, int Slot)
+{
+    const float D = Static.Load(int4(S, VOXEL_OCEAN_CLIP_STATIC_SLICES * Slot, 0)).z;
+    return D == -1.0e6f ? -500.0f : D;
+}
+
+float VoxelOceanClipStaticLandBilinear(Texture2DArray<float4> Static, float2 Texel, int Slot, int Size)
+{
+    const float2 X = Texel - 0.5f;
+    const float2 B = floor(X);
+    const float2 T = X - B;
+    const int2 I0 = int2((int(B.x) % Size + Size) % Size, (int(B.y) % Size + Size) % Size);
+    const int2 I1 = int2((I0.x + 1) % Size, (I0.y + 1) % Size);
+    const float A = VoxelOceanClipStaticLandAt(Static, I0, Slot);
+    const float Bx = VoxelOceanClipStaticLandAt(Static, int2(I1.x, I0.y), Slot);
+    const float By = VoxelOceanClipStaticLandAt(Static, int2(I0.x, I1.y), Slot);
+    const float C = VoxelOceanClipStaticLandAt(Static, I1, Slot);
+    return lerp(lerp(A, Bx, T.x), lerp(By, C, T.x), T.y);
+}
+
+// Stage W9b: the water slice (S4) of the texel holding Texel (the storage coordinate, texels; wrapped
+// over Size), not blended: a texel's level is its body's, and two bodies' levels don't mix (the
+// rings cull where neighbours' differ, VoxelOceanRings.usf); and its lake weight blended (the water's
+// edge where it crosses 0.5).
+float4 VoxelOceanClipStaticWaterAt(Texture2DArray<float4> Static, int2 S, int Slot)
+{
+    return Static.Load(int4(S, VOXEL_OCEAN_CLIP_STATIC_SLICES * Slot + 4, 0));
+}
+
+int2 VoxelOceanClipStaticTexelOf(float2 Texel, int Size)
+{
+    const int2 I = int2(floor(Texel));
+    return int2((I.x % Size + Size) % Size, (I.y % Size + Size) % Size);
+}
+
+float VoxelOceanClipStaticLakeBilinear(Texture2DArray<float4> Static, float2 Texel, int Slot, int Size)
+{
+    const float2 X = Texel - 0.5f;
+    const float2 B = floor(X);
+    const float2 T = X - B;
+    const int2 I0 = int2((int(B.x) % Size + Size) % Size, (int(B.y) % Size + Size) % Size);
+    const int2 I1 = int2((I0.x + 1) % Size, (I0.y + 1) % Size);
+    const float A = VoxelOceanClipStaticWaterAt(Static, I0, Slot).y;
+    const float Bx = VoxelOceanClipStaticWaterAt(Static, int2(I1.x, I0.y), Slot).y;
+    const float By = VoxelOceanClipStaticWaterAt(Static, int2(I0.x, I1.y), Slot).y;
+    const float C = VoxelOceanClipStaticWaterAt(Static, I1, Slot).y;
+    return lerp(lerp(A, Bx, T.x), lerp(By, C, T.x), T.y);
 }
 
 // The shore the layer gives a point whose radial is UpP (planet frame), E1 the clipmap plane's first
@@ -74,7 +135,10 @@ FVoxelOceanShore VoxelOceanClipShoreOf(FVoxelOceanClipStatic St, float3 UpP, flo
         Shore.CoastReachM = CoastLayout.ReachM;
     }
     Shore.BedSlope = St.S0.y;
-    Shore.BedDepth = St.S0.z;
+    // (Stage W9b: under the water's level: a lake's or the sea's.)
+    Shore.BedDepth = St.S0.z + St.S4.x;
+    // Stage W9b: a lake's calm (the long bands and band 2 cut: VoxelOceanFFTEvaluate).
+    Shore.Calm = saturate(St.S4.zw);
     const float2 Rise = float2(St.S1.z, St.S1.w);
     Shore.BedRise = dot(Rise, Rise) > 0.25f ? VoxelOceanRotate(W.Rotation, T1 * Rise.x + T2 * Rise.y) : float3(0.0f, 0.0f, 0.0f);
     return Shore;

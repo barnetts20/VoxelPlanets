@@ -230,6 +230,9 @@ FVoxelLandPixel VoxelLandPixel(VOXEL_LAND_ARGS_DECL float2 PX, float2 PY, float2
         ScreenPart = lerp(ScreenPart, T1 * D1 + T2 * D2, FixedBlend);
     }
     Gradient = Gradient + ScreenPart;
+    // WM2: the coasts' shaping (none in the material, which has no water map: the cache carries
+    // it; Scale 1, no gradient).
+    Gradient = Gradient * H.ShapeScale + H.ShapeGradient;
     Out.Normal = normalize(Up - Gradient);
 
     // The bake's fields at the nearest cell of the warped direction.

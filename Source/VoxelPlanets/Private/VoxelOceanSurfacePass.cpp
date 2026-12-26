@@ -3,6 +3,7 @@
 #include "RenderingThread.h"
 #include "VoxelOceanGPUTime.h"
 #include "VoxelOceanRingDraw.h"
+#include "VoxelOceanDensityParameters.h"
 #include "VoxelOceanFoamTexture.h"
 #include "AtmosphereViewExtension.h"
 
@@ -81,9 +82,71 @@ static TAutoConsoleVariable<int32> CVarVoxelOceanAtmosphereSunScale(
     TEXT("Stage A2: the sun at the water is evaluated on a grid of 1 in this many pixels each way over the view (1 to 16; default 2), filtered bilinearly: the sea under the view is smooth, so nothing but the clouds' shadow edges sharpens with a finer grid."),
     ECVF_RenderThreadSafe);
 
+// Stage W9a (Design/InlandWater.md section 3): the coverage from the truth (the static layer's ground).
+static TAutoConsoleVariable<int32> CVarVoxelOceanCover(
+    TEXT("voxel.Ocean.Cover"),
+    0,
+    TEXT("Stage W9a: where the sea shows is decided by the clipmap's static layer (the land surface cache's ground): 1: the water's edge follows the ground's own waterline, the water covers terrain that stands at or over it only at a coarse detail level (the tolerance below), and gives back what is behind where the ground is above it; 0 (default since stage WM3: the texels it decides by grow with the distance, and their squares showed in the coast's water): by the terrain mesh's depth against the water's alone, as before W9a (the edge's fade widening with the distance)."),
+    ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<float> CVarVoxelOceanCoverTolerance(
+    TEXT("voxel.Ocean.CoverTolerance"),
+    0.002f,
+    TEXT("Stage W9a: how far the terrain mesh may stand from the true ground and still be taken for it (its detail level's error), as a share of the distance from the camera (default 0.002: 2 m at 1 km), between voxel.Ocean.CoverToleranceMin and Max."),
+    ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<float> CVarVoxelOceanCoverToleranceMin(
+    TEXT("voxel.Ocean.CoverToleranceMin"),
+    0.3f,
+    TEXT("Stage W9a: the coverage's least tolerance (m; default 0.3)."),
+    ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<float> CVarVoxelOceanCoverToleranceMax(
+    TEXT("voxel.Ocean.CoverToleranceMax"),
+    50.0f,
+    TEXT("Stage W9a: the coverage's most tolerance (m; default 50)."),
+    ECVF_RenderThreadSafe);
+
+// Stage P1l: the sea from afar, decided by the land bake (VoxelOceanSurfacePass.usf,
+// VoxelOceanFarCoverWeight): coasts and lowlands no longer flicker between land and sea from orbit.
+static TAutoConsoleVariable<int32> CVarVoxelOceanFarCover(
+    TEXT("voxel.Ocean.FarCover"),
+    1,
+    TEXT("Stage P1l: 1 (default): where a pixel spans at least voxel.Ocean.FarCoverCells of the land bake's cells (from orbit, most of the disc), sea and land are decided by the bake's ground along the pixel's direction, not by the terrain mesh's depth against the water's (two coarse tessellations of one sphere, which fight at coasts and lowlands from a few radii out). The terrestrial generator only. 0: by the depths, as before."),
+    ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<float> CVarVoxelOceanFarCoverTolerance(
+    TEXT("voxel.Ocean.FarCoverTolerance"),
+    0.02f,
+    TEXT("Stage P1l: how far the terrain mesh may stand from the bake's ground and still be taken for it, far off, as a share of the distance (default 0.02: a coarse brick's chord stands up to about a hundredth of its distance off the true ground). Uncapped."),
+    ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<float> CVarVoxelOceanFarCoverCells(
+    TEXT("voxel.Ocean.FarCoverCells"),
+    0.5f,
+    TEXT("Stage P1l: the pixel's footprint, in land bake cells, from which the bake decides the coverage (all of it from twice that; default 0.5). Higher: the depths decide further out (the bake has no detail layers, so near a coast it can differ from the mesh by a cell's detail)."),
+    ECVF_RenderThreadSafe);
+
+// Stage W9b2: the coverage's debug views (VoxelOceanSurfacePass.usf, SurfacePS's end).
+static TAutoConsoleVariable<int32> CVarVoxelOceanDebugCover(
+    TEXT("voxel.Ocean.DebugCover"),
+    0,
+    TEXT("Stage W9b2: the ocean's coverage in flat colours (best in the unlit view; every water fragment shown, nothing given back): 1 the decision (red given back as land, green the truth's edge, yellow the fade by the thickness behind, blue no truth; bright where the water shows, dark where it fades; white where CoverPS pushed the terrain back), 2 the water's depth by the truth (blue light to dark over 0-20 m, red land, grey no truth), 3 the water's level (cyan a lake's, its green the lake's weight; grey the sea's), 4 the rings' vertex colours (with voxel.Ocean.DebugRings 1: red under land, blue a neighbour at another level, green a lake's level, white an invalid clipmap level). 0 off."),
+    ECVF_RenderThreadSafe);
+
+// Stage WM3: the surface's level discard (VoxelOceanSurfacePass.usf, SurfacePS; SurfaceCoverOn bits 2-3).
+static TAutoConsoleVariable<int32> CVarVoxelOceanLevelDiscard(
+    TEXT("voxel.Ocean.LevelDiscard"),
+    1,
+    TEXT("Stage WM3: 1 (default): the rings' lake layer draws only where the lake's weight is at least a half (the debug views' lake colour's test, from the clipmap's static layer) and not on a triangle between two lakes' levels; 0: all of it. The debug views (voxel.Ocean.DebugCover) show those fragments instead."),
+    ECVF_RenderThreadSafe);
+
 namespace VoxelOceanSurfacePassDetail
 {
     constexpr int32 ThreadGroupSize = 8;
+    // Stage W9a: CoverPS pushes depths only with the view's camera this far above the sea (cm): from
+    // in the waves or under them the water is seen from below.
+    constexpr double CoverPushMinHeight = 200.0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -239,6 +302,9 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVoxelOceanSurfaceParameters, )
     SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, SurfaceColors)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SurfaceIndices)
     SHADER_PARAMETER(uint32, SurfaceTexWords)
+    SHADER_PARAMETER(uint32, SurfaceLakeFirst)
+    // Stage WM3: the density's inputs, for the land's own lake rule per pixel (VoxelOceanTerrainDepth.ush).
+    SHADER_PARAMETER_STRUCT_INCLUDE(FVoxelOceanDensityParameters, Density)
     SHADER_PARAMETER(FVector4f, SurfaceOrigin)
     SHADER_PARAMETER(FVector4f, SurfacePlanetRotation)
     SHADER_PARAMETER(FMatrix44f, SurfaceRelToClip)
@@ -287,6 +353,14 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVoxelOceanSurfaceParameters, )
     SHADER_PARAMETER_TEXTURE(Texture2DArray, SurfaceClipFineHistory)
     SHADER_PARAMETER(FVector4f, SurfaceClipFineInfo)
     SHADER_PARAMETER_TEXTURE(Texture2DArray<float4>, SurfaceClipStatic)
+    // Stage W9a: the coverage (VoxelOceanCoverTruthAt).
+    SHADER_PARAMETER(FVector3f, SurfaceViewToSample)
+    SHADER_PARAMETER(FVector4f, SurfaceCover)
+    SHADER_PARAMETER(uint32, SurfaceCoverOn)
+    // Stage P1l: the far coverage (voxel.Ocean.FarCover*).
+    SHADER_PARAMETER(FVector4f, SurfaceCoverFar)
+    // Stage W9b2: voxel.Ocean.DebugCover.
+    SHADER_PARAMETER(uint32, SurfaceCoverDebug)
     SHADER_PARAMETER(FVector4f, SurfaceFilter)
     SHADER_PARAMETER(FVector4f, SurfaceCrest)
     SHADER_PARAMETER(FVector3f, SurfaceScattering)
@@ -358,6 +432,73 @@ public:
 };
 
 IMPLEMENT_GLOBAL_SHADER(FVoxelOceanSurfacePS, "/Plugin/VoxelPlanets/Private/VoxelOceanSurfacePass.usf", "SurfacePS", SF_Pixel);
+
+// Stage W9a: the coverage's depth before the surface (CoverPS: the pushes and their marks) and after
+// it (RestorePS: the depth before the ocean where a mark is left), over the view's rect (CoverVS).
+BEGIN_SHADER_PARAMETER_STRUCT(FVoxelOceanCoverParameters, )
+    SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+    SHADER_PARAMETER(FVector4f, SurfaceOrigin)
+    SHADER_PARAMETER(FMatrix44f, SurfaceRelToClip)
+    SHADER_PARAMETER(FMatrix44f, SurfaceClipToRel)
+    SHADER_PARAMETER(FUintVector2, SurfaceViewMin)
+    SHADER_PARAMETER(FUintVector2, SurfaceViewSize)
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SurfaceBehindDepth)
+    SHADER_PARAMETER(FVector4f, SurfaceContactUp)
+    SHADER_PARAMETER(FVector4f, SurfaceRotation)
+    SHADER_PARAMETER_TEXTURE(Texture2D, SurfaceClipInfo)
+    SHADER_PARAMETER_ARRAY(FVector4f, VoxelOceanClipInfoConstants, [VoxelOceanClipmap::InfoRows])
+    SHADER_PARAMETER(uint32, SurfaceClipOn)
+    SHADER_PARAMETER(FVector4f, SurfaceClipFineInfo)
+    SHADER_PARAMETER_TEXTURE(Texture2DArray<float4>, SurfaceClipStatic)
+    SHADER_PARAMETER(FVector3f, SurfaceViewToSample)
+    SHADER_PARAMETER(FVector4f, SurfaceCover)
+    SHADER_PARAMETER(uint32, SurfaceCoverOn)
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SurfaceCoverMark)
+    // Stage P1l: the far coverage reads the land bake along the pixel's direction from the planet's centre.
+    SHADER_PARAMETER(FVector4f, SurfaceCoverFar)
+    SHADER_PARAMETER(FVector3f, SurfaceCenter)
+    SHADER_PARAMETER_STRUCT_INCLUDE(FVoxelOceanDensityParameters, Density)
+    RENDER_TARGET_BINDING_SLOTS()
+END_SHADER_PARAMETER_STRUCT()
+
+class FVoxelOceanCoverVS : public FGlobalShader
+{
+public:
+    DECLARE_GLOBAL_SHADER(FVoxelOceanCoverVS);
+    using FParameters = FVoxelOceanCoverParameters;
+    SHADER_USE_PARAMETER_STRUCT(FVoxelOceanCoverVS, FGlobalShader);
+    static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+    {
+        return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+    }
+};
+IMPLEMENT_GLOBAL_SHADER(FVoxelOceanCoverVS, "/Plugin/VoxelPlanets/Private/VoxelOceanSurfacePass.usf", "CoverVS", SF_Vertex);
+
+class FVoxelOceanCoverPS : public FGlobalShader
+{
+public:
+    DECLARE_GLOBAL_SHADER(FVoxelOceanCoverPS);
+    using FParameters = FVoxelOceanCoverParameters;
+    SHADER_USE_PARAMETER_STRUCT(FVoxelOceanCoverPS, FGlobalShader);
+    static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+    {
+        return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+    }
+};
+IMPLEMENT_GLOBAL_SHADER(FVoxelOceanCoverPS, "/Plugin/VoxelPlanets/Private/VoxelOceanSurfacePass.usf", "CoverPS", SF_Pixel);
+
+class FVoxelOceanRestorePS : public FGlobalShader
+{
+public:
+    DECLARE_GLOBAL_SHADER(FVoxelOceanRestorePS);
+    using FParameters = FVoxelOceanCoverParameters;
+    SHADER_USE_PARAMETER_STRUCT(FVoxelOceanRestorePS, FGlobalShader);
+    static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+    {
+        return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+    }
+};
+IMPLEMENT_GLOBAL_SHADER(FVoxelOceanRestorePS, "/Plugin/VoxelPlanets/Private/VoxelOceanSurfacePass.usf", "RestorePS", SF_Pixel);
 
 // ---------------------------------------------------------------------------------------------
 // The spray (stage W3o; VoxelOceanSpray.usf). Parameter names must match it exactly.
@@ -820,6 +961,8 @@ void FVoxelOceanSurfacePass::Render_RenderThread(FPostOpaqueRenderParameters& Pa
     P->SurfaceColors = Rings.Colors;
     P->SurfaceIndices = Rings.Indices;
     P->SurfaceTexWords = Rings.TexWords;
+    P->SurfaceLakeFirst = Rings.LakeFirstTriangle;
+    Params.Rings->FillLand_RenderThread(GraphBuilder, P->Density);
     P->SurfaceOrigin = FVector4f((float)Origin.X, (float)Origin.Y, (float)Origin.Z, (float)FMath::Clamp(ViewHeight, -1.0e9, 1.0e9));
     P->SurfacePlanetRotation = FVector4f((float)PlanetRotation.X, (float)PlanetRotation.Y, (float)PlanetRotation.Z, (float)PlanetRotation.W);
     P->SurfaceRelToClip = FMatrix44f(RelToClip);
@@ -928,6 +1071,32 @@ void FVoxelOceanSurfacePass::Render_RenderThread(FPostOpaqueRenderParameters& Pa
     P->SurfaceClipFineInfo = FVector4f(bFineHistory ? Rings.ClipFineInfo.X : 0.0f, bFineHistory ? Rings.ClipFineInfo.Y : 1.0f, bStatic ? 1.0f : 0.0f,
         bStrain ? 1.0f : 0.0f);
     P->SurfaceClipStatic = bStatic ? Rings.ClipStatic : GBlackArrayTexture->TextureRHI.GetReference();
+    // Stage W9a: the coverage from the static layer (its ground), when the clipmap has one: bit 0 the
+    // truth for the surface's edge and the land, bit 1 CoverPS's pushes (the camera well above the
+    // sea). The tolerance (cm) and a pixel's angle; the selection camera from the view's.
+    TShaderMapRef<FVoxelOceanCoverVS> CoverVertexShader(ShaderMap);
+    TShaderMapRef<FVoxelOceanCoverPS> CoverPixelShader(ShaderMap);
+    TShaderMapRef<FVoxelOceanRestorePS> RestorePixelShader(ShaderMap);
+    const bool bCoverShaders = CoverVertexShader.IsValid() && CoverPixelShader.IsValid() && RestorePixelShader.IsValid();
+    const bool bCover = bStatic && CVarVoxelOceanCover.GetValueOnRenderThread() != 0 && bCoverShaders;
+    // Stage P1l: the far coverage, from the land bake (the terrestrial generator's: LandMode 1), runs the
+    // same cover passes, with or without W9a's near truth.
+    const bool bFarCover = P->Density.Land.LandMode != 0u && CVarVoxelOceanFarCover.GetValueOnRenderThread() != 0 && bCoverShaders;
+    const bool bCoverPasses = bCover || bFarCover;
+    const bool bCoverPush = bCoverPasses && ViewHeight > CoverPushMinHeight;
+    {
+        const double M11 = View.ViewMatrices.GetProjectionMatrix().M[1][1];
+        const float PixelAngle = M11 > 0.0 ? (float)(2.0 / (M11 * (double)Size.Y)) : 1.0e-3f;
+        const float TolMin = FMath::Max(CVarVoxelOceanCoverToleranceMin.GetValueOnRenderThread(), 0.01f) * 100.0f;
+        const float TolMax = FMath::Max(CVarVoxelOceanCoverToleranceMax.GetValueOnRenderThread() * 100.0f, TolMin);
+        P->SurfaceCover = FVector4f(TolMin, FMath::Max(CVarVoxelOceanCoverTolerance.GetValueOnRenderThread(), 0.0f), TolMax, PixelAngle);
+        P->SurfaceCoverFar = FVector4f(FMath::Max(CVarVoxelOceanFarCoverTolerance.GetValueOnRenderThread(), 0.0f),
+            FMath::Max(CVarVoxelOceanFarCoverCells.GetValueOnRenderThread(), 0.01f), 0.0f, 0.0f);
+        P->SurfaceCoverOn = (bCover ? 1u : 0u) | (bCoverPush ? 2u : 0u) | (bFarCover ? 16u : 0u)
+            | ((uint32)FMath::Clamp(CVarVoxelOceanLevelDiscard.GetValueOnRenderThread(), 0, 2) << 2);
+        P->SurfaceViewToSample = FVector3f(ViewOrigin - W.CameraWorld);
+        P->SurfaceCoverDebug = (uint32)FMath::Clamp(CVarVoxelOceanDebugCover.GetValueOnRenderThread(), 0, 4);
+    }
     P->SurfaceCascadeFoamSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Clamp>::GetRHI();
     P->SurfacePixelFoam = FVector4f(FMath::Clamp(Params.FoamDetail, 0.0f, 1.0f), FMath::Max(Params.FoamDetailDistanceM, 1.0f) * 100.0f,
         bCascadeFoam ? 1.0f : 0.0f, Params.bCubicFiltering ? 1.0f : 0.0f);
@@ -985,9 +1154,68 @@ void FVoxelOceanSurfacePass::Render_RenderThread(FPostOpaqueRenderParameters& Pa
     P->SurfaceFoamInfo = FVector4f(1.0f / FMath::Max(Params.FoamTileM, 1.0f), bFoamSet ? (float)FoamSet->Mips : 1.0f, bFoamSet ? 1.0f : 0.0f,
         FMath::Clamp(Params.FoamSoftness, 0.0f, 1.0f));
 
+    // -- Stage W9a: the coverage's marks, and CoverPS's pushes before the surface -------------------
+    // The marks are the scene's texels (the depth's size): 1 where a pushed depth or a pixel given
+    // back as land waits for RestorePS, 0 where the water drew. Bound for the surface either way (its
+    // second target), unread without the coverage.
+    FRDGTextureRef CoverMark = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(SceneDepth->Desc.Extent, PF_R8, FClearValueBinding::Black,
+        TexCreate_RenderTargetable | TexCreate_ShaderResource), TEXT("Voxel.OceanCoverMark"));
+    auto FillCover = [&](FVoxelOceanCoverParameters* C)
+    {
+        C->View = View.ViewUniformBuffer;
+        C->SurfaceOrigin = P->SurfaceOrigin;
+        C->SurfaceRelToClip = P->SurfaceRelToClip;
+        C->SurfaceClipToRel = P->SurfaceClipToRel;
+        C->SurfaceViewMin = P->SurfaceViewMin;
+        C->SurfaceViewSize = P->SurfaceViewSize;
+        C->SurfaceBehindDepth = BehindDepth;
+        C->SurfaceContactUp = P->SurfaceContactUp;
+        C->SurfaceRotation = P->SurfaceRotation;
+        C->SurfaceClipInfo = P->SurfaceClipInfo;
+        for (int32 i = 0; i < VoxelOceanClipmap::InfoRows; i++)
+            C->VoxelOceanClipInfoConstants[i] = P->VoxelOceanClipInfoConstants[i];
+        C->SurfaceClipOn = P->SurfaceClipOn;
+        C->SurfaceClipFineInfo = P->SurfaceClipFineInfo;
+        C->SurfaceClipStatic = P->SurfaceClipStatic;
+        C->SurfaceViewToSample = P->SurfaceViewToSample;
+        C->SurfaceCover = P->SurfaceCover;
+        C->SurfaceCoverOn = P->SurfaceCoverOn;
+        // (Stage P1l: the far truth's inputs.)
+        C->SurfaceCoverFar = P->SurfaceCoverFar;
+        C->SurfaceCenter = P->SurfaceCenter;
+        C->Density = P->Density;
+    };
+    if (bCoverPasses)
+    {
+        FVoxelOceanCoverParameters* C = GraphBuilder.AllocParameters<FVoxelOceanCoverParameters>();
+        FillCover(C);
+        C->RenderTargets[0] = FRenderTargetBinding(CoverMark, ERenderTargetLoadAction::EClear);
+        C->RenderTargets.DepthStencil = FDepthStencilBinding(SceneDepth, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthWrite_StencilNop);
+        GraphBuilder.AddPass(RDG_EVENT_NAME("VoxelOceanCover %dx%d", Size.X, Size.Y), C, ERDGPassFlags::Raster,
+            [C, CoverVertexShader, CoverPixelShader, Rect](FRHICommandList& RHICmdList)
+            {
+                RHICmdList.SetViewport((float)Rect.Min.X, (float)Rect.Min.Y, 0.0f, (float)Rect.Max.X, (float)Rect.Max.Y, 1.0f);
+                FGraphicsPipelineStateInitializer PSO;
+                RHICmdList.ApplyCachedRenderTargets(PSO);
+                PSO.BlendState = TStaticBlendState<>::GetRHI();
+                PSO.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+                PSO.DepthStencilState = TStaticDepthStencilState<true, CF_Always>::GetRHI();
+                PSO.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
+                PSO.BoundShaderState.VertexShaderRHI = CoverVertexShader.GetVertexShader();
+                PSO.BoundShaderState.PixelShaderRHI = CoverPixelShader.GetPixelShader();
+                PSO.PrimitiveType = PT_TriangleList;
+                SetGraphicsPipelineState(RHICmdList, PSO, 0);
+                SetShaderParameters(RHICmdList, CoverVertexShader, CoverVertexShader.GetVertexShader(), *C);
+                SetShaderParameters(RHICmdList, CoverPixelShader, CoverPixelShader.GetPixelShader(), *C);
+                RHICmdList.DrawPrimitive(0, 1, 1);
+            });
+    }
+
     P->RenderTargets[0] = FRenderTargetBinding(SceneColor, ERenderTargetLoadAction::ELoad);
+    // (Stage W9a: the marks second, so the velocity is third.)
+    P->RenderTargets[1] = FRenderTargetBinding(CoverMark, bCoverPasses ? ERenderTargetLoadAction::ELoad : ERenderTargetLoadAction::ENoAction);
     if (bVelocity)
-        P->RenderTargets[1] = FRenderTargetBinding(Parameters.VelocityTexture, ERenderTargetLoadAction::ELoad);
+        P->RenderTargets[2] = FRenderTargetBinding(Parameters.VelocityTexture, ERenderTargetLoadAction::ELoad);
     P->RenderTargets.DepthStencil = FDepthStencilBinding(SceneDepth, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthWrite_StencilNop);
 
     // As the mesh drew them: the default winding culled, the view's mirror reversing it.
@@ -1011,6 +1239,34 @@ void FVoxelOceanSurfacePass::Render_RenderThread(FPostOpaqueRenderParameters& Pa
             SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), *P);
             RHICmdList.DrawPrimitive(0, Triangles, 1);
         });
+
+    // Stage W9a: the depth before the ocean wherever a mark is left (a push no water drew over, a
+    // pixel given back as land), before anything reads the depth past the ocean (SelfLitCS below).
+    if (bCoverPasses)
+    {
+        FVoxelOceanCoverParameters* C = GraphBuilder.AllocParameters<FVoxelOceanCoverParameters>();
+        FillCover(C);
+        C->SurfaceCoverMark = CoverMark;
+        C->RenderTargets.DepthStencil = FDepthStencilBinding(SceneDepth, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthWrite_StencilNop);
+        GraphBuilder.AddPass(RDG_EVENT_NAME("VoxelOceanCoverRestore"), C, ERDGPassFlags::Raster,
+            [C, CoverVertexShader, RestorePixelShader, Rect](FRHICommandList& RHICmdList)
+            {
+                RHICmdList.SetViewport((float)Rect.Min.X, (float)Rect.Min.Y, 0.0f, (float)Rect.Max.X, (float)Rect.Max.Y, 1.0f);
+                FGraphicsPipelineStateInitializer PSO;
+                RHICmdList.ApplyCachedRenderTargets(PSO);
+                PSO.BlendState = TStaticBlendState<>::GetRHI();
+                PSO.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+                PSO.DepthStencilState = TStaticDepthStencilState<true, CF_Always>::GetRHI();
+                PSO.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
+                PSO.BoundShaderState.VertexShaderRHI = CoverVertexShader.GetVertexShader();
+                PSO.BoundShaderState.PixelShaderRHI = RestorePixelShader.GetPixelShader();
+                PSO.PrimitiveType = PT_TriangleList;
+                SetGraphicsPipelineState(RHICmdList, PSO, 0);
+                SetShaderParameters(RHICmdList, CoverVertexShader, CoverVertexShader.GetVertexShader(), *C);
+                SetShaderParameters(RHICmdList, RestorePixelShader, RestorePixelShader.GetPixelShader(), *C);
+                RHICmdList.DrawPrimitive(0, 1, 1);
+            });
+    }
 
     // Stage A2: the pixels the sea drew (its depth over what lay behind), which the atmosphere's march
     // leaves its surface multiply off: the sea dimmed its own sun and what it shows from behind.

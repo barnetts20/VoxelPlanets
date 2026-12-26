@@ -549,6 +549,9 @@ TSharedPtr<const FVoxelLandBake, ESPMode::ThreadSafe> VoxelLandClimate::MakeIceS
         Key = HashCombine(Key, ::GetTypeHash(V));
     Key = HashCombine(Key, 0x5E1Fu);
     Out->Key = Key == Base.Key ? Key ^ 0x80000000u : Key;
+    // WM1: the coarse water map for the shelf's sea and lakes (the sea bit as the loop above left
+    // it: the enclosed sea kept, the filled cells land; the lakes under the shelf gone).
+    Out->BuildWaterMap();
 
     const int32 Interior = 6 * N * N;
     UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Ice shelf: %.2f%% of the surface (front %.1f C, wanders %.1f C; %.0f m rising %.0f m, roll %.0f m, draft %.0f m), heights %.0f .. %.0f m, %d sea cells; %.2f s."),

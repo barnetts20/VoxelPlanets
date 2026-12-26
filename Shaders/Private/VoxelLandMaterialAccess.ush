@@ -258,6 +258,14 @@ VOXEL_FUNC float2 VoxelLandMaterialNoise(Texture2D NoiseTex, Texture2D ConstTex,
 #define LandRiverMinLog2Area VoxelLandConstF(LandConstTex, VOXEL_LAND_MC_RIVER_MIN_LOG2_AREA)
 #define LandLakeShoreBand VoxelLandConstF(LandConstTex, VOXEL_LAND_MC_LAKE_SHORE_BAND)
 #define LandHasWater VoxelLandConstU(LandConstTex, VOXEL_LAND_MC_HAS_WATER)
+// WM2: no water map in the material (the cache carries the coasts' shaping): the shaping leaves
+// every surface as it is, and the map's reads are never reached.
+#define LandHasWaterMap 0u
+#define LandWaterShapeA float4(0.0f, 0.0f, 0.0f, 0.0f)
+#define LandWaterShapeB float4(0.0f, 0.0f, 0.0f, 0.0f)
+#define LandWaterShelf float4(0.0f, 0.0f, 0.0f, 0.0f)
+#define VOXEL_LAND_WATER_MAP(I) 0u
+#define VOXEL_LAND_WATER_LEVEL(B) 0.0f
 #define LandRiverMeander VoxelLandConstF(LandConstTex, VOXEL_LAND_MC_RIVER_MEANDER)
 #define LandRiverFalls VoxelLandConstF(LandConstTex, VOXEL_LAND_MC_RIVER_FALLS)
 #define LandDetailTexelsPerCell VoxelLandConstF(LandConstTex, VOXEL_LAND_MC_DETAIL_TEXELS_PER_CELL)

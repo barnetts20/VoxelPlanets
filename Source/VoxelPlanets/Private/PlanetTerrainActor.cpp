@@ -1,5 +1,7 @@
 #include "PlanetTerrainActor.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "PlanetActor.h"
+#include "PlanetSpawnTimeline.h"
 #include "VoxelPlanets.h"
 #include "VoxelTerrestrialDensity.h"
 #include "VoxelLandMaterial.h"
@@ -29,6 +31,9 @@ void APlanetTerrainActor::BeginDestroy()
 void APlanetTerrainActor::Tick(float DeltaTime)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(APlanetTerrainActor::Tick);
+    // Stage P1k: the terrain's part of its planet's build frames (the bricks' first setup).
+    APlanetActor* const BuildPlanet = Cast<APlanetActor>(GetOwner());
+    FPlanetSpawnPart BuildPart(BuildPlanet ? BuildPlanet->GetRunningSpawnTimeline() : nullptr, FPlanetSpawnTimeline::EPart::Terrain);
     Super::Tick(DeltaTime);
     // The land view's legend while one is on (VoxelLandDebugViews.h), once the terrain runs.
     if (!BrickTerrain.IsValid() || !BrickTerrain->IsRunning() || !DensityCompositor.IsValid()) return;
@@ -197,7 +202,12 @@ void APlanetTerrainActor::OnWorldPostActorTick(UWorld* World, ELevelTick TickTyp
     // A world delegate, not the actor's tick: a parked planet (SetDormant: hidden, tick off) must
     // not keep writing its land cache and pushing material parameters every frame (R1, PLN-1).
     if (World == GetWorld() && !IsTerrainDestroyed() && IsActorTickEnabled() && !IsHidden())
+    {
+        // Stage P1k: its part of its planet's build frames.
+        APlanetActor* const BuildPlanet = Cast<APlanetActor>(GetOwner());
+        FPlanetSpawnPart BuildPart(BuildPlanet ? BuildPlanet->GetRunningSpawnTimeline() : nullptr, FPlanetSpawnTimeline::EPart::TerrainMaterial);
         UpdateLandMaterial(true);
+    }
 }
 
 void APlanetTerrainActor::UpdateLandMaterial(bool bTickCache)

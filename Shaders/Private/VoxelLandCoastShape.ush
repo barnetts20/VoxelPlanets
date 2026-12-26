@@ -1,0 +1,245 @@
+// VoxelLandCoastShape.ush - The water map's shaping (Design/WaterMap.md sections 2, 3 and 6; stage
+// WM2): the terrain near a body of water made to cross the body's level along one coastline at
+// every detail level, with beaches, cliffs and shelves. Shared subset (VoxelShaderCompat.h): the
+// density on both backends (VoxelLandHeightDF, FVoxelTerrestrialDensity::LandSurfaceAt), the land
+// cache writer and the queries run this code; WM0's look test signed off its numbers
+// (Tools/LandWaterHarness).
+//
+// AT A SAMPLE whose surface is S (m about sea level: the whole chain at the sample's own footprint,
+// detail included), its point LP on the sea-level sphere and Q the sampling warp's:
+// 1. THE BODY: the coarse water map at Q (VoxelLandWaterMap.ush). None, a lake whose cells'
+//    footprint doesn't reach the point (Inside 0: an outlet valley lower than the lake stays dry),
+//    or the sea more than 2 cells from its cells (an inland basin below sea level the ocean drains:
+//    the shore field's sea is the same sea bit, which bridges 3 cells) leaves the surface as it is.
+// 2. THE SHELF: every height near the body comes down by P = min(cap, slope x Inside), Inside the
+//    depth into the body's cells (lakes 3% to 8 m, the sea 0.5% to 8 m). The bake fills a lake's
+//    basin to its spill and the rivers' floors through it lie at the level: without this its bed
+//    lies within a metre of the water over whole cells.
+// 3. THE GATE: a sample standing farther than the gate from the level (after the shelf) keeps its
+//    surface: the coast surface can't put it in the band.
+// 4. THE COAST SURFACE s_c: the whole chain again at the fixed coastal band-limit F_c (detail
+//    included: from 20 km down it carries much of a coast's relief), less the shelf. Every detail
+//    level evaluates the same s_c, so its crossing of the level, the coastline, is one line.
+//    e = s_c - L, its slope g (the bake's, hills' and peaks' gradients through the carve, as the
+//    carve's own), d = e / max(g, g_min): the distance to the coastline.
+// 5. A river's own water (its level over the body's) is the river's: the surface as it is.
+// 6. THE SHAPE: the style from the coast's slope (a cliff from CliffSlope to twice it, lower where
+//    the bake's relief is high), the target T (land: L + max(k e, m |d|); water: L - max(k_w |e|,
+//    m |d|)), the blend T + (S - T) smoothstep(0, band, |d|), then the clamp: within ClampM of the
+//    coastline h - L keeps e's sign by at least m min(|d|, ClampM). So the terrain crosses the
+//    level where e does, at every detail level.
+//
+// THE GRADIENT (the cache's and the material's normals): the shaped height as a function of S, e
+// and |d|, h(S, e, |d|), so grad h = dh/dS grad S + (dh/de + dh/d|d| sign(d) / max(g, g_min))
+// grad s_c, the shelf's own (its slope times the map's distance gradient) taken from both. A
+// consumer scales the surface's gradient by Scale and adds Gradient, as it does the carve's.
+//
+// THE KNOBS (FVoxelTerrestrialSettings, "Terrestrial|Coasts"; FVoxelTerrestrialDensity packs them):
+//   LandWaterShapeA: beach k, least slope m, band (m), cliff band (m)
+//   LandWaterShapeB: cliff slope, cliff relief (m), F_c (cm, the coast surface's footprint), gate (m)
+//   LandWaterShelf:  lake slope, lake cap (m), sea slope, sea cap (m)
+// read as the land code's other inputs (globals in the shaders, members on the CPU, zero in the
+// material, which has no map: LandHasWaterMap 0 leaves every surface as it is).
+//
+// Include after VoxelLandGully.ush (VoxelLandSurfaceDF), VoxelLandDetail.ush and
+// VoxelLandWaterMap.ush.
+
+#ifndef VOXEL_LAND_COAST_SHAPE_USH
+#define VOXEL_LAND_COAST_SHAPE_USH
+
+#ifndef VOXEL_FUNC
+#define VOXEL_FUNC
+#endif
+
+// The knobs WM0 kept fixed: the bed's steepness against the terrain's near the shore under the
+// water, the clamp's reach (m), the least slope d divides by, and how far over the body's level a
+// river's water must stand to be the river's (m).
+#define VOXEL_LAND_COAST_WATER_K 1.0f
+#define VOXEL_LAND_COAST_CLAMP_M 60.0f
+#define VOXEL_LAND_COAST_G_MIN 0.004f
+#define VOXEL_LAND_COAST_RIVER_OVER_M 0.5f
+// How far from the sea's cells (in cells) the sea's shaping reaches. Below-sea basins that near are
+// the sea's already (the bake's sea bit bridges 3 cells, VoxelLandSea::Mark), so the ocean floods
+// them too; farther ones stay dry, as the ocean draws them.
+#define VOXEL_LAND_COAST_SEA_REACH_CELLS 2.0f
+
+/** The coast's style at a point: how much a cliff (0 .. 1), the beach's steepness against the
+ *  terrain's, the band's width (m). */
+struct FVoxelLandCoastStyle
+{
+    float Cliff;
+    float BeachK;
+    float BandM;
+};
+
+/** A (beach k, least slope, band, cliff band) and B (cliff slope, cliff relief, ...): the style
+ *  from the bake's local relief (m) and the coast surface's slope G. */
+VOXEL_FUNC FVoxelLandCoastStyle VoxelLandCoastStyleOf(float4 A, float4 B, float ReliefM, float G)
+{
+    FVoxelLandCoastStyle S;
+    // (The bake's relief alone said "cliff" round every lake in a mountain basin, its shore flat:
+    // the coast's own slope decides, the relief only lowering the slope it takes.)
+    const float Slope = B.x * lerp(1.0f, 0.6f, smoothstep(B.y, 2.0f * B.y, ReliefM));
+    S.Cliff = smoothstep(Slope, 2.0f * Slope, G);
+    S.BeachK = lerp(A.x, 1.0f, S.Cliff);
+    S.BandM = lerp(A.z, A.w, S.Cliff);
+    return S;
+}
+
+/** The shaped height (m) and its partial derivatives by S, e and |d|. */
+struct FVoxelLandCoastHeight
+{
+    float H;
+    float DS;
+    float DE;
+    float DAD;
+};
+
+/** A sample of surface S (m) near a body of level L, the coast surface's E and D there (m), the
+ *  style St and the least slope MinSlope: VoxelLandWaterShape of WM0 (Tools/LandWaterHarness),
+ *  with the derivatives. */
+VOXEL_FUNC FVoxelLandCoastHeight VoxelLandCoastHeightOf(FVoxelLandCoastStyle St, float MinSlope, float S, float L, float E, float D)
+{
+    FVoxelLandCoastHeight Out;
+    const float AD = abs(D);
+    const float A = smoothstep(0.0f, St.BandM, AD);
+    const float DA = St.BandM > 0.0f && AD < St.BandM ? 6.0f * (AD / St.BandM) * (1.0f - AD / St.BandM) / St.BandM : 0.0f;
+    const float ClampAD = min(AD, VOXEL_LAND_COAST_CLAMP_M);
+    const float ClampSlope = AD < VOXEL_LAND_COAST_CLAMP_M ? MinSlope : 0.0f;
+    if (E >= 0.0f)
+    {
+        // The beach: as steep as BeachK of the terrain at the shore, at least MinSlope.
+        const bool bByE = St.BeachK * E >= MinSlope * AD;
+        const float T = L + (bByE ? St.BeachK * E : MinSlope * AD);
+        const float DTE = bByE ? St.BeachK : 0.0f;
+        const float DTAD = bByE ? 0.0f : MinSlope;
+        Out.H = T + (S - T) * A;
+        Out.DS = A;
+        Out.DE = DTE * (1.0f - A);
+        Out.DAD = DTAD * (1.0f - A) + (S - T) * DA;
+        const float Floor = L + MinSlope * ClampAD;
+        if (Out.H < Floor)
+        {
+            Out.H = Floor;
+            Out.DS = 0.0f;
+            Out.DE = 0.0f;
+            Out.DAD = ClampSlope;
+        }
+    }
+    else
+    {
+        // The shelf near the shore: at least MinSlope deep a metre out.
+        const bool bByE = VOXEL_LAND_COAST_WATER_K * -E >= MinSlope * AD;
+        const float T = L - (bByE ? VOXEL_LAND_COAST_WATER_K * -E : MinSlope * AD);
+        const float DTE = bByE ? VOXEL_LAND_COAST_WATER_K : 0.0f;
+        const float DTAD = bByE ? 0.0f : -MinSlope;
+        Out.H = T + (S - T) * A;
+        Out.DS = A;
+        Out.DE = DTE * (1.0f - A);
+        Out.DAD = DTAD * (1.0f - A) + (S - T) * DA;
+        const float Ceiling = L - MinSlope * ClampAD;
+        if (Out.H > Ceiling)
+        {
+            Out.H = Ceiling;
+            Out.DS = 0.0f;
+            Out.DE = 0.0f;
+            Out.DAD = -ClampSlope;
+        }
+    }
+    return Out;
+}
+
+/** What the shaping did at a sample. */
+struct FVoxelLandCoastShape
+{
+    float Delta;        // m added to the surface (the shelf and the shape)
+    float Scale;        // d (the shaped height) / d (the surface): scales the surface's gradient
+    float3 Gradient;    // m/m, tangent: the shaping's own (with bGradient)
+    uint Body;          // the map's body (0: none, or a lake whose cells don't reach here)
+    float Level;        // its level (m about sea level)
+    bool bRiver;        // a river's own water here: the river's, not the body's
+    bool bShaped;       // inside the gate: the coast surface was evaluated
+    float E;            // the coast surface's height over the level (m; with bShaped)
+    float D;            // the distance to the coastline (m, plus on land; with bShaped)
+};
+
+VOXEL_FUNC FVoxelLandCoastShape VoxelLandCoastShapeNone()
+{
+    FVoxelLandCoastShape Out;
+    Out.Delta = 0.0f;
+    Out.Scale = 1.0f;
+    Out.Gradient = float3(0.0f, 0.0f, 0.0f);
+    Out.Body = 0u;
+    Out.Level = 0.0f;
+    Out.bRiver = false;
+    Out.bShaped = false;
+    Out.E = 0.0f;
+    Out.D = 0.0f;
+    return Out;
+}
+
+/** The shaping at the sample LP (on the sea-level sphere, double-float cm) whose sampling warp
+ *  gives Q (and DW, its Jacobian's rows) and whose surface is S (m about sea level, detail
+ *  included). bGradient (a constant) adds the shaping's gradient. */
+VOXEL_FUNC FVoxelLandCoastShape VoxelLandCoastShapeAt(VOXEL_LAND_ARGS_DECL float2 LPX, float2 LPY, float2 LPZ, float2 QX, float2 QY, float2 QZ,
+    float3 DWX, float3 DWY, float3 DWZ, float S, bool bGradient)
+{
+    FVoxelLandCoastShape Out = VoxelLandCoastShapeNone();
+    if (LandHasWaterMap == 0u) return Out;
+    const float4 KA = LandWaterShapeA;
+    const float4 KB = LandWaterShapeB;
+    const float4 KS = LandWaterShelf;
+    // The map at the warped point (its sphere's radius from the face-centre cell's arc).
+    const float RadiusM = LandCellM * float(LandN) * 0.63661977236758134f;
+    const FVoxelLandWaterMapSample M = VoxelLandWaterMapAt(VOXEL_LAND_ARGS float3(QX.x, QY.x, QZ.x), LandN, LandPad, RadiusM);
+    const bool bLake = M.Body >= VOXEL_LAND_WATER_BODY_LAKE0;
+    // A lake: over its cells' footprint. The sea: within VOXEL_LAND_COAST_SEA_REACH_CELLS of its
+    // cells (the drawn coast stands hundreds of metres off the bake's on low coasts).
+    const bool bReached = bLake ? M.Inside > 0.0f : M.Distance > -VOXEL_LAND_COAST_SEA_REACH_CELLS * LandCellM;
+    if (M.Body == VOXEL_LAND_WATER_BODY_NONE || !bReached) return Out;
+    Out.Body = M.Body;
+    Out.Level = M.Level;
+    const float L = M.Level;
+
+    // The shelf.
+    const float ShelfSlope = bLake ? KS.x : KS.z;
+    const float ShelfCap = bLake ? KS.y : KS.w;
+    const float P = min(ShelfCap, ShelfSlope * M.Inside);
+    const float3 PGrad = (M.Inside > 0.0f && ShelfSlope * M.Inside < ShelfCap) ? M.Gradient * ShelfSlope : float3(0.0f, 0.0f, 0.0f);
+    const float S1 = S - P;
+    Out.Delta = -P;
+    if (bGradient) Out.Gradient = -PGrad;
+    if (abs(S1 - L) > KB.w) return Out;
+
+    // The coast surface at F_c, less the shelf.
+    const FVoxelLandSurface C = VoxelLandSurfaceDF(VOXEL_LAND_ARGS LPX, LPY, LPZ, QX, QY, QZ, DWX, DWY, DWZ, KB.z, true);
+    if (C.River.WaterKind == VOXEL_LAND_WATER_RIVER && C.River.WaterLevel > L + VOXEL_LAND_COAST_RIVER_OVER_M)
+    {
+        Out.bRiver = true;
+        return Out;
+    }
+    const float SeaWeight = lerp(0.25f, 1.0f, smoothstep(-50.0f, 50.0f, C.Bake));
+    const float Detail = VoxelLandDetailDF(VOXEL_LAND_ARGS LPX, LPY, LPZ, KB.z, false).Unit * (LandDetailAmplitude * SeaWeight * C.DetailScale) * 0.01f;
+    const float Sc = C.Bake + C.Hills + C.Peaks + C.Gully + C.Carve + Detail - P;
+    const float3 GV = (C.BakeGradient + C.HillGradient + C.PeakGradient) * C.CarveScale + C.CarveGradient;
+    const float G = length(GV);
+    const float GM = max(G, VOXEL_LAND_COAST_G_MIN);
+    const float E = Sc - L;
+    const float D = E / GM;
+    const float Relief = VoxelLandBakeSampleDF(VOXEL_LAND_ARGS QX, QY, QZ, true).Relief;
+    const FVoxelLandCoastStyle St = VoxelLandCoastStyleOf(KA, KB, Relief, G);
+    const FVoxelLandCoastHeight H = VoxelLandCoastHeightOf(St, KA.y, S1, L, E, D);
+    Out.bShaped = true;
+    Out.E = E;
+    Out.D = D;
+    Out.Delta = H.H - S;
+    Out.Scale = H.DS;
+    if (bGradient)
+    {
+        const float Coast = H.DE + H.DAD * (D < 0.0f ? -1.0f : 1.0f) / GM;
+        Out.Gradient = (GV - PGrad) * Coast - PGrad * H.DS;
+    }
+    return Out;
+}
+
+#endif // VOXEL_LAND_COAST_SHAPE_USH

@@ -39,7 +39,8 @@
 // themselves with the depth of the bake and the gullies below the level (2 x the shore band to
 // 40 m: shelves keep their relief, floors are smooth); the peaks stay. Within 2 x LakeShoreBand of
 // the level the surface is eased toward it, s - L -> (s - L) smoothstep(|s - L| / 2 band): a bench
-// at the waterline.
+// at the waterline (W9b2: under the level over a quarter of that band, so the margins keep their
+// depth).
 //
 // The detail layer, added after, fades in the valley (1 - pull) and under a lake's weight.
 //
@@ -66,6 +67,7 @@
 #define VOXEL_LAND_CARVE_SOFT 0.5f              // m: the smooth positive part's half-width
 #define VOXEL_LAND_LAKE_HILL_KEEP 0.15f         // the hills' share left on a deep lake floor
 #define VOXEL_LAND_LAKE_HILL_DEPTH 40.0f        // m: where they are down to it
+#define VOXEL_LAND_LAKE_BENCH_UNDER 0.25f       // W9b2: the shore's bench under the level, a share of its band above
 #define VOXEL_LAND_RIVER_WATER_SHARE 0.8f       // the channel's water depth over its depth (bankfull less a freeboard)
 #define VOXEL_LAND_VALLEY_SLOPE_LOW 0.25f       // the valley walls' slope on gentle reaches (14 degrees)
 #define VOXEL_LAND_VALLEY_SLOPE_HIGH 0.7f       // on steep ones, from 3% of grade (35 degrees)
@@ -1091,7 +1093,11 @@ VOXEL_FUNC FVoxelLandShore VoxelLandLakeShore(VOXEL_LAND_ARGS_DECL FVoxelLandLak
     float GS = 1.0f;
     if (LandLakeShoreBand > 0.0f)
     {
-        const float Band = 2.0f * LandLakeShoreBand;
+        // W9b2: under the level the bench is a quarter as wide (VOXEL_LAND_LAKE_BENCH_UNDER): eased
+        // over the whole band it crushed a lake's margins toward the level (a metre of water left
+        // at 7 cm, three at 1.5 m), sheets of water centimetres deep that no water surface can draw
+        // against the terrain at any detail level. Above the level, the beach, as before.
+        const float Band = 2.0f * LandLakeShoreBand * (X < 0.0f ? VOXEL_LAND_LAKE_BENCH_UNDER : 1.0f);
         const float T = saturate(abs(X) / Band);
         const float Ease = T * T * (3.0f - 2.0f * T);
         G = X * Ease;

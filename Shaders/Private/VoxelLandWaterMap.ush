@@ -1,0 +1,269 @@
+// VoxelLandWaterMap.ush - The coarse water map (Design/WaterMap.md section 1; stage WM1): per land
+// bake cell, which body of water the cell belongs to or lies nearest, that body's level, and the
+// signed distance to the body's cell boundary. Shared subset (VoxelShaderCompat.h): the CPU
+// samples it here (FVoxelLandBake::SampleWaterMap) and the land chain will on both backends (WM2:
+// the shaping's body, level and shelf; WM3: the ocean's levels).
+//
+// THE MAP IS THE BAKE'S. It is made from the bake alone when a bake is ready (FVoxelLandBake::
+// BuildWaterMap, VoxelLandWaterMap.h), so it is there before the first terrain sample, and it is
+// read at the sampling warp's point (the bake's frame), as the lakes are: its coasts are the
+// drawn terrain's coasts to within the coarse cells. Where exactly the shore lies is the fine
+// coastline's business (WM2, the coast surface crossing the body's level); this map says which
+// body is near, at what level, and roughly how far.
+//
+// THE BODIES (one 16-bit id a cell):
+//   0                       none: land farther than the reach from any body;
+//   1                       the sea: the sea-connected cells (FVoxelLandBake::SeaBit, with its
+//                           bridge, spill and lagoons); level 0;
+//   2 + k                   kept lake k (FVoxelLandBake::Lakes[k]): its cells, joined at its level
+//                           (VoxelLandSea::FloodLakes' rule); level the lake's;
+//   2 + Lakes.Num() + u     a lake's cells no kept lake names (none expected; logged).
+// A water cell is its own body's. A land cell takes the body whose boundary is nearest, within
+// VOXEL_LAND_WATER_MAP_REACH_CELLS cells; past that, none. Inland basins below sea level that hold
+// no lake are land: dry, as today.
+//
+// THE DISTANCE (m): from the cell's centre to the nearest point of its body's cell boundary (the
+// midpoint between a body cell and a neighbour of another body), over the cube sphere with the
+// faces' edges joined: plus inside the body, minus outside it; clamped to the reach (a water cell
+// deeper than the reach reads plus the reach). Its zero line is the body's cell boundary, half a
+// cell out from the outermost water cells' centres. The level and the body come with it; the
+// shore itself lies wherever the fine coastline puts it.
+//
+// A CELL is one uint: the body in the low 16 bits, the distance in the high 16 as offset binary
+// (32768 is 0) in VOXEL_LAND_WATER_MAP_UNITS per cell (a cell is the arc of a face-centre cell,
+// pi / 2 R / N): 0.75 m steps at 3 km cells, the reach of 4 cells within the range. The levels
+// are a table by body (m about sea level; 0 for none and the sea).
+//
+// A SAMPLE (VoxelLandWaterMapAt) at a point Q (the bake's frame, any length) reads the four cells
+// around it on the face of Q's largest component, one cell past a face edge taking the next face's
+// edge cell (VoxelLandWaterMapCellIndex: VoxelLandLakeCellIndex's rule, so the faces read the same
+// cells at their shared edge). Its body: of the bodies with water cells among the four, the one
+// whose water cells carry the most bilinear weight; else the one whose land cells (nearest it)
+// carry the most; else none. The distance is the bilinear mean of the four cells' distances to that
+// body, a cell of another body or of none counting minus the reach; the gradient (per metre, tangent
+// at Q, into the body) is that bilinear's. Inside is the bilinear of the cells' distances into the
+// body with the others at 0: the depth into the body's cells that the shelf (WM0's profile, a
+// slope times it to a cap) reads, positive across the whole footprint of a body cell.
+//
+// The cells reach this code through VOXEL_LAND_WATER_MAP(I) (padded cell index I, the bake's
+// layout) and the levels through VOXEL_LAND_WATER_LEVEL(B), read as globals in the shaders and as
+// members of the C++ struct the file is included in (the land code's convention,
+// VoxelLandAccess.ush), with VOXEL_LAND_ARGS_DECL first for the material's host.
+
+// NO INCLUDE GUARD for the functions: on the CPU each host struct includes the file for its own
+// members (FVoxelLandBake's sampler, the density's land sampler), and a unity build can put two
+// hosts in one translation unit. The macros are each guarded; a host includes the file once.
+
+#ifndef VOXEL_FUNC
+#define VOXEL_FUNC
+#endif
+
+#ifndef VOXEL_LAND_ARGS_DECL
+#define VOXEL_LAND_ARGS_DECL
+#endif
+#ifndef VOXEL_LAND_ARGS
+#define VOXEL_LAND_ARGS
+#endif
+
+/** The map's cell at padded cell index I (uint). */
+#ifndef VOXEL_LAND_WATER_MAP
+#define VOXEL_LAND_WATER_MAP(I) LandWaterMap[I]
+#endif
+
+/** Body B's level (m about sea level). */
+#ifndef VOXEL_LAND_WATER_LEVEL
+#define VOXEL_LAND_WATER_LEVEL(B) LandWaterLevel[B]
+#endif
+
+// Keep equal to VoxelLandWaterMap::ReachCells and ::Units (VoxelLandWaterMap.h; FVoxelLandBake::
+// BuildWaterMap static_asserts both).
+#ifndef VOXEL_LAND_WATER_MAP_REACH_CELLS
+#define VOXEL_LAND_WATER_MAP_REACH_CELLS 4
+#define VOXEL_LAND_WATER_MAP_UNITS 4096.0f
+#define VOXEL_LAND_WATER_BODY_NONE 0u
+#define VOXEL_LAND_WATER_BODY_SEA 1u
+#define VOXEL_LAND_WATER_BODY_LAKE0 2u
+#endif
+
+/** What the map says at a point. */
+struct FVoxelLandWaterMapSample
+{
+    uint Body;          // VOXEL_LAND_WATER_BODY_*: none, the sea, a lake
+    float Level;        // the body's level (m about sea level; 0 for none)
+    float Distance;     // m to the body's cell boundary: plus inside, minus outside (minus the reach for none)
+    float Inside;       // m into the body: the bilinear of the cells' distances inside, 0 for cells outside it
+    float Weight;       // the bilinear weight of the four cells that are the body's (0 for none)
+    float3 Gradient;    // the distance's gradient (per m, tangent at the point, into the body)
+};
+
+VOXEL_FUNC FVoxelLandWaterMapSample VoxelLandWaterMapNone(float ReachM)
+{
+    FVoxelLandWaterMapSample Out;
+    Out.Body = VOXEL_LAND_WATER_BODY_NONE;
+    Out.Level = 0.0f;
+    Out.Distance = -ReachM;
+    Out.Inside = 0.0f;
+    Out.Weight = 0.0f;
+    Out.Gradient = float3(0.0f, 0.0f, 0.0f);
+    return Out;
+}
+
+/** A face-centre cell's arc (m) for a sphere of RadiusM and N cells a face edge. */
+VOXEL_FUNC float VoxelLandWaterMapCellM(float RadiusM, uint N)
+{
+    return 1.57079632679489662f * RadiusM / float(max(N, 1u));
+}
+
+VOXEL_FUNC uint VoxelLandWaterMapPack(uint Body, float DistanceUnits)
+{
+    const float Q = clamp(floor(DistanceUnits + 0.5f), -32767.0f, 32767.0f);
+    return (Body & 0xffffu) | (uint(int(Q) + 32768) << 16u);
+}
+
+VOXEL_FUNC uint VoxelLandWaterMapBodyOf(uint Cell)
+{
+    return Cell & 0xffffu;
+}
+
+/** A cell's distance in cells (plus inside its body). */
+VOXEL_FUNC float VoxelLandWaterMapCellsOf(uint Cell)
+{
+    return float(int(Cell >> 16u) - 32768) / VOXEL_LAND_WATER_MAP_UNITS;
+}
+
+/** The padded cell index the map reads for face cell (I, J), I and J from -1 to N: the cell itself
+ *  inside the face; one cell past an edge, the next face's edge-row cell in step along the shared
+ *  edge; past a corner, the face's corner cell (VoxelLandLakeCellIndex's rule, with N and Pad as
+ *  arguments). */
+VOXEL_FUNC uint VoxelLandWaterMapCellIndex(uint Face, int I, int J, uint N, uint Pad)
+{
+    const int NI = int(N);
+    const uint Side = N + 2u * Pad;
+    const bool bOutI = I < 0 || I >= NI;
+    const bool bOutJ = J < 0 || J >= NI;
+    uint F2 = Face;
+    int I2 = clamp(I, 0, NI - 1);
+    int J2 = clamp(J, 0, NI - 1);
+    if (bOutI != bOutJ)
+    {
+        // The point on the shared edge level with the cell, a quarter of a cell past it.
+        const float Along = VoxelCubeCellCentre(bOutI ? J : I, N);
+        const float Past = ((bOutI ? I : J) < 0 ? -1.0f : 1.0f) * (1.0f + 0.5f / float(NI));
+        const float3 Dir = bOutI ? VoxelCubeDirection(Face, Past, Along) : VoxelCubeDirection(Face, Along, Past);
+        const float AX = abs(Dir.x);
+        const float AY = abs(Dir.y);
+        const float AZ = abs(Dir.z);
+        const uint Axis = (AX >= AY && AX >= AZ) ? 0u : (AY >= AZ ? 1u : 2u);
+        const float NC = VoxelCubeComponent(Dir, Axis);
+        F2 = Axis * 2u + (NC < 0.0f ? 1u : 0u);
+        const float InvN = 1.0f / abs(NC);
+        const float S = atan(VoxelCubeComponent(Dir, VoxelCubeUAxis(F2)) * InvN) * 1.27323954473516269f;
+        const float T = atan(VoxelCubeComponent(Dir, VoxelCubeVAxis(F2)) * InvN) * 1.27323954473516269f;
+        I2 = clamp(int(floor((S + 1.0f) * 0.5f * float(NI))), 0, NI - 1);
+        J2 = clamp(int(floor((T + 1.0f) * 0.5f * float(NI))), 0, NI - 1);
+    }
+    return F2 * Side * Side + uint(J2 + int(Pad)) * Side + uint(I2 + int(Pad));
+}
+
+/** The map at Q (the bake's frame, any length; not 0): N cells a face edge, Pad apron cells, a
+ *  sphere of RadiusM (for the metres). */
+VOXEL_FUNC FVoxelLandWaterMapSample VoxelLandWaterMapAt(VOXEL_LAND_ARGS_DECL float3 Q, uint N, uint Pad, float RadiusM)
+{
+    const float CellM = VoxelLandWaterMapCellM(RadiusM, N);
+    const float ReachM = float(VOXEL_LAND_WATER_MAP_REACH_CELLS) * CellM;
+    FVoxelLandWaterMapSample Out = VoxelLandWaterMapNone(ReachM);
+    if (N == 0u) return Out;
+    const float AX = abs(Q.x);
+    const float AY = abs(Q.y);
+    const float AZ = abs(Q.z);
+    const uint Axis = (AX >= AY && AX >= AZ) ? 0u : (AY >= AZ ? 1u : 2u);
+    const float QN = VoxelCubeComponent(Q, Axis);
+    if (!(abs(QN) > 0.0f)) return Out;
+    const uint Face = Axis * 2u + (QN < 0.0f ? 1u : 0u);
+    const uint UA = VoxelCubeUAxis(Face);
+    const uint VA = VoxelCubeVAxis(Face);
+    const float Den = abs(QN);
+    const float RU = VoxelCubeComponent(Q, UA) / Den;
+    const float RV = VoxelCubeComponent(Q, VA) / Den;
+    // Cell coordinates (cell K's centre at K): X = (4 / pi atan(u / n) + 1) N / 2 - 1 / 2.
+    const float HalfN = 0.5f * float(N);
+    const float X = (atan(RU) * 1.27323954473516269f + 1.0f) * HalfN - 0.5f;
+    const float Y = (atan(RV) * 1.27323954473516269f + 1.0f) * HalfN - 0.5f;
+    const float FX0 = floor(X);
+    const float FY0 = floor(Y);
+    const float FX = X - FX0;
+    const float FY = Y - FY0;
+    const int I0 = int(FX0);
+    const int J0 = int(FY0);
+    uint Cells[4];
+    float W[4];
+    for (uint k = 0u; k < 4u; k++)
+    {
+        const uint DI = k & 1u;
+        const uint DJ = k >> 1u;
+        const int I = clamp(I0 + int(DI), -1, int(N));
+        const int J = clamp(J0 + int(DJ), -1, int(N));
+        Cells[k] = VOXEL_LAND_WATER_MAP(VoxelLandWaterMapCellIndex(Face, I, J, N, Pad));
+        W[k] = (DI == 1u ? FX : 1.0f - FX) * (DJ == 1u ? FY : 1.0f - FY);
+    }
+    // The body: of the bodies with water among the four cells, the one whose water cells carry the
+    // most weight; with no water cell among them, the one whose cells (land near it) carry the most
+    // (the first of equals). So a point next to a lake's cell is the lake's, though the land around
+    // may lie nearer the sea.
+    uint Body = VOXEL_LAND_WATER_BODY_NONE;
+    float BestWater = 0.0f;
+    float BestNear = 0.0f;
+    for (uint a = 0u; a < 4u; a++)
+    {
+        const uint B = VoxelLandWaterMapBodyOf(Cells[a]);
+        if (B == VOXEL_LAND_WATER_BODY_NONE) continue;
+        float Wet = 0.0f;
+        float All = 0.0f;
+        for (uint b = 0u; b < 4u; b++)
+        {
+            const bool bMine = VoxelLandWaterMapBodyOf(Cells[b]) == B;
+            All += bMine ? W[b] : 0.0f;
+            Wet += (bMine && VoxelLandWaterMapCellsOf(Cells[b]) > 0.0f) ? W[b] : 0.0f;
+        }
+        if (Wet > BestWater || (BestWater == 0.0f && Wet == 0.0f && All > BestNear))
+        {
+            BestWater = Wet;
+            BestNear = All;
+            Body = B;
+        }
+    }
+    if (Body == VOXEL_LAND_WATER_BODY_NONE) return Out;
+    float Best = 0.0f;
+    for (uint e = 0u; e < 4u; e++)
+        Best += VoxelLandWaterMapBodyOf(Cells[e]) == Body ? W[e] : 0.0f;
+    // The four distances to that body (cells), minus the reach for the others'.
+    float D[4];
+    for (uint c = 0u; c < 4u; c++)
+        D[c] = VoxelLandWaterMapBodyOf(Cells[c]) == Body ? VoxelLandWaterMapCellsOf(Cells[c]) : -float(VOXEL_LAND_WATER_MAP_REACH_CELLS);
+    const float DX0 = D[0] + (D[1] - D[0]) * FX;
+    const float DX1 = D[2] + (D[3] - D[2]) * FX;
+    // Inside: the bilinear of the cells' depths into the body, 0 outside it (WM0's shelf measure).
+    const float IX0 = max(D[0], 0.0f) + (max(D[1], 0.0f) - max(D[0], 0.0f)) * FX;
+    const float IX1 = max(D[2], 0.0f) + (max(D[3], 0.0f) - max(D[2], 0.0f)) * FX;
+    Out.Inside = (IX0 + (IX1 - IX0) * FY) * CellM;
+    Out.Body = Body;
+    Out.Level = Body == VOXEL_LAND_WATER_BODY_SEA ? 0.0f : VOXEL_LAND_WATER_LEVEL(Body);
+    Out.Distance = (DX0 + (DX1 - DX0) * FY) * CellM;
+    Out.Weight = Best;
+    // The gradient: per cell along the face's U and V, then through the cell coordinates'
+    // derivatives by the unit direction (dX/dP = 2 N / pi / (1 + r^2) (U - r Nrm) / n), per metre.
+    const float GX = ((D[1] - D[0]) * (1.0f - FY) + (D[3] - D[2]) * FY) * CellM;
+    const float GY = (DX1 - DX0) * CellM;
+    const float L = length(Q);
+    const float3 P = Q / L;
+    const float PN = abs(VoxelCubeComponent(P, Axis));
+    const float3 Nrm = VoxelCubeAxisVector(Axis) * VoxelCubeNormalSign(Face);
+    const float K = float(N) * 0.63661977236758134f / PN;   // 2 N / pi / n
+    const float3 DXdP = (VoxelCubeAxisVector(UA) - Nrm * RU) * (K / (1.0f + RU * RU));
+    const float3 DYdP = (VoxelCubeAxisVector(VA) - Nrm * RV) * (K / (1.0f + RV * RV));
+    float3 G = (DXdP * GX + DYdP * GY) / RadiusM;
+    G = G - P * dot(G, P);
+    Out.Gradient = G;
+    return Out;
+}
+

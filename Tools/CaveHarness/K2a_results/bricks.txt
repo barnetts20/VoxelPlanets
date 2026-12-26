@@ -1,0 +1,23 @@
+(Run before the stage's last two fixes, the sinkhole's slope factor and the sea caves' mouths, which only touch those parts.)
+  camera 2 m above the valley:
+   level  wanted land/caves  surface land/caves
+       7       0 / 0             0 / 0     
+       6     311 / 311          75 / 75    
+       5     702 / 702         207 / 207   
+       4     707 / 707         214 / 214   
+       3     654 / 654         185 / 185   
+       2     646 / 712         226 / 296   
+       1     646 / 723         204 / 316   
+       0     828 / 941         278 / 326   
+   all      4494 / 4750   (+5.7%)     1389 / 1619   (+16.6%)
+  camera in a tier-2 cavern 23 m down:
+   level  wanted land/caves  surface land/caves
+       7       0 / 0             0 / 0     
+       6     314 / 314          75 / 75    
+       5     698 / 698         219 / 219   
+       4     660 / 660         200 / 200   
+       3     593 / 615         195 / 195   
+       2     643 / 752         224 / 232   
+       1     582 / 751         190 / 276   
+       0     714 / 979         269 / 387   
+   all      4204 / 4769   (+13.4%)     1372 / 1584   (+15.5%)

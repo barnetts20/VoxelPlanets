@@ -3,7 +3,7 @@
 // plus the hillside layers (hills, peaks, strata, dunes, the glacial and polar surfaces, the
 // ice sheets), the gullies (VoxelLandGully.ush), the detail layer (VoxelLandDetail.ush, N1) and
 // the rivers' and lakes' carve (VoxelLandCarve.ush), from the shared land code the GPU runs too;
-// and the caves carved into it (VoxelLandCaves.ush, K1).
+// and the caves carved into it (VoxelLandCaves.ush, K2).
 
 #pragma once
 
@@ -16,8 +16,21 @@ struct FVoxelLandBake;
 struct FVoxelLandClimateField;
 struct FVoxelLandNoiseSet;
 struct FVoxelLandRiverSet;
+struct FVoxelLandWaterMapSample;
 struct FVoxelTerrestrialSettings;
 namespace VoxelShader { struct FVoxelLandSamplerCPU; }
+
+/** A cave entrance near a point (FVoxelTerrestrialDensity::FindCaveEntrances; the console command
+ *  voxel.Caves.Entrances). Positions in the planet frame (cm, from the centre), on the land. */
+struct FVoxelCaveEntrance
+{
+    FVector Site = FVector::ZeroVector;    // over its passage, at the land
+    FVector Mouth = FVector::ZeroVector;   // where the land opens into it (the site when it doesn't)
+    double DistanceM = 0.0;                // from the query point, along the sea-level sphere
+    double RockM = 0.0;                    // the rock over its passage (by the cave map)
+    bool bRamp = false;                    // a walk-in ramp; else a sinkhole
+    bool bOpen = false;                    // the land opens into it (at the finest footprint)
+};
 
 /** The terrestrial generator on the CPU. Immutable after construction; safe to call from any
  *  thread. */
@@ -52,10 +65,10 @@ public:
     /** The base's, then the warp's octaves and the Land* block (LandMode 1). */
     virtual void BuildGPUData(FVoxelDensityGPUData& Out) const override;
 
-    /** K1: whether the caves may hold surface in Region (a cave there at Footprint:
-     *  VoxelLandCaves.ush VoxelCaveBoxMayHold), for an empty test whose sample proved it solid:
-     *  the caves' distance is exact only near them, so a sample far from one reads the land's
-     *  depth. */
+    /** Whether the caves may hold surface in Region at Footprint (VoxelLandCaves.ush
+     *  VoxelCaveBoxMayHold: the cave map's bounds over the texels the box spans), for an empty
+     *  test whose sample proved it solid: the caves' distance reads the land's depth away from
+     *  them. */
     virtual bool MayHoldSurfaceInSolid(const FBox& Region, double Footprint) const override;
 
     /** The generator's bake (never null). */
@@ -67,14 +80,31 @@ public:
     /** T5c: the climate the dunes were placed by (null: no dunes). */
     const TSharedPtr<const FVoxelLandClimateField, ESPMode::ThreadSafe>& GetLandClimate() const { return LandClimate; }
 
-    /** K1: the caves' constants (CaveOn 0: none) and the cave bake they read (null: none). */
+    /** The cave entrances (ramps and sinkholes; not the mouths in valley walls or the sea caves)
+     *  within RadiusM of Point (planet frame, cm; any altitude), nearest first, each with where it
+     *  opens at the land: a sinkhole at its axis or within its radius, a ramp along its heading.
+     *  For finding caves (voxel.Caves.Entrances); tens of milliseconds for a few kilometres. */
+    void FindCaveEntrances(const FVector& Point, double RadiusM, TArray<FVoxelCaveEntrance>& Out) const;
+
+    /** WM1 (Design/WaterMap.md section 1): the coarse water map at Direction (planet frame, any
+     *  length, not 0): the bake's map (FVoxelLandBake::SampleWaterMap) at the sampling warp's
+     *  point, where the lakes are read. Any thread. For the debug view (voxel.Land.WaterMap) until
+     *  the shaping (WM2) and the ocean (WM3) read the map themselves. */
+    FVoxelLandWaterMapSample WaterMapAt(const FVector& Direction) const;
+
+    /** Stage WM3 (debug): the bake's own lake level (m; below -1e30: none) in the bake cell the
+     *  sampling warp's point of Direction lies in (the debug views' lake colour's per-cell rule),
+     *  that cell (padded index, -1: none), and whether the lakes are carved (LandHasWater: the
+     *  colour then takes VoxelLandLakeAt). Any thread. */
+    float BakeLakeLevelAt(const FVector& Direction, int32& OutCell, bool& bOutCarved) const;
+
+    /** The caves' constants (CaveOn 0: none) and the cave bake they read (null: none). */
     const FVoxelCaveConstants& GetCaveConstants() const { return CaveConstants; }
     const TSharedPtr<const FVoxelLandCaveBake, ESPMode::ThreadSafe>& GetLandCaves() const { return LandCaves; }
 
 protected:
-    /** The density with the caves (K1): the land as HeightAt gives it, then the caves carved
-     *  (VoxelLandCaves.ush, smax in cm). The caves gathered once per cave cell and 32 m of
-     *  altitude while consecutive samples stay in them (exact: VoxelCaveGather's region). */
+    /** The density with the caves: the land as HeightAt gives it, then the caves carved
+     *  (VoxelLandCaves.ush VoxelCaveDistance per sample, smax in cm). */
     virtual void SampleRange(const FSampleInput& Input, int32 Begin, int32 End, double Footprint, float* DensityOut) const override;
 
 private:
@@ -84,17 +114,21 @@ private:
     /** The same, and with OutWater the water there (WaterAt), with OutBake the bake's height
      *  through the warp (m about sea level; the caves' sample). */
     double LandSurfaceAt(const FVector& SurfacePoint, double Footprint, FVoxelWaterSample* OutWater, float* OutBake = nullptr) const;
+    /** The caves' distance (m; positive in rock, VOXEL_CAVE_FAR: none) at Position (planet frame,
+     *  cm) at Footprint (cm), and the land's height there (m about sea level). */
+    float CaveDistanceAt(const FVector& Position, double Footprint, float& OutLandM) const;
     /** The land sampler (LandSampler) from the constants and buffers above, once the
      *  constructor has them all. */
     void BuildLandSampler();
 
-    /** K1: the caves' constants for InLand and the bake, and the cave bake (kept with the bake
+    /** The caves' constants for InLand and the bake, and the cave bake (kept with the bake
      *  while its key holds: VoxelLand::GetCaveBake, else MakeCaveBake), set on the sampler. After
      *  BuildLandSampler. */
     void BuildCaves(const FVoxelTerrestrialSettings& InLand);
-    /** The cave bake (VoxelLandCaves.ush VOXEL_CAVE_WORD): per padded bake cell, the bake through
-     *  the sampling warp at the cell's centre (its height, drainage and relief; the province
-     *  bilinear at the warped point), then the local base over VoxelLandRelief's window. */
+    /** The cave bake (VoxelLandCaves.ush VOXEL_CAVE_WORD): per padded bake cell, the land's height
+     *  at the cell's centre with a one-cell footprint (LandSurfaceAt), the bake's drainage and
+     *  relief through the sampling warp and the province bilinear at the warped point; then the
+     *  local base, the lowest of the heights over VoxelLandRelief's window. */
     TSharedPtr<FVoxelLandCaveBake, ESPMode::ThreadSafe> MakeCaveBake() const;
 
     TSharedPtr<const FVoxelLandBake, ESPMode::ThreadSafe> LandBake;
@@ -184,6 +218,12 @@ private:
     float LandRiverMeander = 0.0f;      // R3: RiverMeander (the meanders' swing)
     float LandRiverFalls = 0.0f;        // R3: RiverFalls (the knickpoints' falls)
     uint32 LandHasWater = 0;                   // 1: the bake's lake levels (its Water) are read
+    // WM2: the coasts' shaping by the bake's water map (VoxelLandCoastShape.ush; the settings'
+    // "Terrestrial|Coasts").
+    uint32 LandHasWaterMap = 0;                // 1: shaped (bShapeCoasts and the bake has its map)
+    FVector4f LandWaterShapeA = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);   // beach k, least slope, band (m), cliff band (m)
+    FVector4f LandWaterShapeB = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);   // cliff slope, cliff relief (m), F_c (cm), gate (m)
+    FVector4f LandWaterShelf = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);    // lake slope, lake cap (m), sea slope, sea cap (m)
     // N1: the detail layer from the pack's detail set (VoxelLandDetail.ush): its A channel at
     // LandDetailScales scales, 16 times apart.
     float LandDetailTexelsPerCell = 0.0f;      // the first scale's (0: no detail)
@@ -259,7 +299,7 @@ private:
     float LandPolarDuneMean = 0.0f;
     float LandPolarDuneFade = 0.0f;
 
-    // K1: the caves (VoxelLandCaves.ush): the constants (CaveOn 0: none) and the cave bake.
+    // The caves (VoxelLandCaves.ush): the constants (CaveOn 0: none) and the cave bake.
     FVoxelCaveConstants CaveConstants;
     TSharedPtr<const FVoxelLandCaveBake, ESPMode::ThreadSafe> LandCaves;
 

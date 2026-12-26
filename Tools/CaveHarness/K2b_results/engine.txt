@@ -1,0 +1,2 @@
+sample from a double-float position against the harness's: 12000 samples, cells+fraction within 1.57e-05, frame within 1.43e-07; distance within 0.002 m (1846 near caves)
+solid-region test: 2100 boxes (16 footprints a side, 1..32 m), 41 hold a cave by the grid, the test keeps 1978 and calls 122 empty: 0 misses

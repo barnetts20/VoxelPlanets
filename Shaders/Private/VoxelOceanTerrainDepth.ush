@@ -56,6 +56,9 @@ float ShoreMarginM;
 float DepthFootprint;
 // The sea sphere's radius (cm, double-float; 0: unknown, no lift; stage O9b2).
 float2 SeaRadius;
+// Stage WM3: 1 where the land's lake levels per cell are bound (LandWater), whether or not its lakes
+// are carved (LandHasWater): the debug views' lake colour reads them either way.
+uint OceanLakeLevels;
 
 // The land surface cache (stage O9m; VoxelLandCache.ush, FVoxelOceanLandCacheRHI): the depths read
 // it wherever it holds the point (LandCacheOn 0: none). Its heights are about its own sea-level
@@ -140,6 +143,123 @@ FVoxelOceanCacheDepth VoxelOceanCacheDepthAt(int X, int Y, int Z, float Footprin
 {
     return VoxelOceanCacheDepthAtDF(VoxelDFMul(VoxelDFFromInt(X), HalfFinest), VoxelDFMul(VoxelDFFromInt(Y), HalfFinest),
         VoxelDFMul(VoxelDFFromInt(Z), HalfFinest), Footprint);
+}
+
+// Stage W9b (Design/InlandWater.md): the kept lake at lattice point (X, Y, Z): VoxelLandLakeAt at the
+// sampling warp's point of its direction on the land's sea-level sphere: the bake's lake levels per
+// cell, exactly as the terrain's carve and the debug views' lake colours take them (water where its
+// weight is at least 0.5 and its level over the ground; its weight over 0 up to a cell past the
+// lake's cells). Weight 0: none.
+// (Stage WM3 fix 2: the land's own rule first. WM2 had the coarse water map's lake here, and the
+// map came out without some of the lakes the terrain is carved and coloured for, so they drew no
+// water at all; the map stays the fallback for a bake whose lakes aren't carved.)
+// The kept lake at a point on the land's sea-level sphere (double-float cm, planet frame): the land's
+// own rule at the sampling warp's point (VoxelOceanLakeAt's).
+FVoxelLandLake VoxelOceanLakeAtLandPoint(float2 PX, float2 PY, float2 PZ)
+{
+    const FVoxelLandWarp Warp = VoxelLandWarpDF(VOXEL_LAND_ARGS PX, PY, PZ);
+    // The debug views' lake colour (VoxelLandDebugColor.ush, the rivers' and the lakes' views), branch
+    // for branch: with the lakes carved, the carved lake (its weight, its level); else, with the lake
+    // levels bound, the level of the bake cell the warped point lies in (weight 1 there). (Every
+    // lake, a lagoon a few metres over the sea too: the rings' lake layer draws it at its own level
+    // over the sea layer.)
+    if (LandHasWater != 0u) return VoxelLandLakeAt(VOXEL_LAND_ARGS Warp.QX, Warp.QY, Warp.QZ, false);
+    if (OceanLakeLevels != 0u)
+    {
+        FVoxelLandLake Cell = VoxelLandLakeNone();
+        const float3 D = normalize(float3(Warp.QX.x, Warp.QY.x, Warp.QZ.x));
+        const float AX = abs(D.x);
+        const float AY = abs(D.y);
+        const float AZ = abs(D.z);
+        uint Axis = 2u;
+        if (AX >= AY && AX >= AZ) Axis = 0u;
+        else if (AY >= AZ) Axis = 1u;
+        const float PN = VoxelCubeComponent(D, Axis);
+        const uint Face = Axis * 2u + (PN < 0.0f ? 1u : 0u);
+        const float Den = max(abs(PN), 1.0e-20f);
+        const float S = atan(VoxelCubeComponent(D, VoxelCubeUAxis(Face)) / Den) * 1.27323954473516269f;
+        const float T = atan(VoxelCubeComponent(D, VoxelCubeVAxis(Face)) / Den) * 1.27323954473516269f;
+        const int N = int(LandN);
+        const int I = clamp(int(floor((S + 1.0f) * 0.5f * float(N))), 0, N - 1);
+        const int J = clamp(int(floor((T + 1.0f) * 0.5f * float(N))), 0, N - 1);
+        const uint Side = LandN + 2u * LandPad;
+        const float Level = VOXEL_LAND_WATER(Face * Side * Side + uint(J + int(LandPad)) * Side + uint(I + int(LandPad)));
+        if (Level > -1.0e30f)
+        {
+            Cell.Weight = 1.0f;
+            Cell.Level = Level;
+        }
+        return Cell;
+    }
+    FVoxelLandLake Mapped = VoxelLandLakeNone();
+    const FVoxelLandWaterMapSample M = VoxelLandWaterMapAt(VOXEL_LAND_ARGS float3(Warp.QX.x, Warp.QY.x, Warp.QZ.x), LandN, LandPad,
+        LandCellM * float(LandN) * 0.63661977236758134f);
+    if (M.Body >= VOXEL_LAND_WATER_BODY_LAKE0 && M.Inside > 0.0f)
+    {
+        Mapped.Weight = 1.0f;
+        Mapped.Level = M.Level;
+    }
+    return Mapped;
+}
+
+FVoxelLandLake VoxelOceanLakeAt(int X, int Y, int Z)
+{
+    if (LandMode == 0u || (LandHasWater == 0u && OceanLakeLevels == 0u && LandHasWaterMap == 0u)) return VoxelLandLakeNone();
+    const float2 PX = VoxelDFMul(VoxelDFFromInt(X), HalfFinest);
+    const float2 PY = VoxelDFMul(VoxelDFFromInt(Y), HalfFinest);
+    const float2 PZ = VoxelDFMul(VoxelDFFromInt(Z), HalfFinest);
+    const float2 Radius = VoxelDFSqrt(VoxelDFAdd(VoxelDFAdd(VoxelDFMul(PX, PX), VoxelDFMul(PY, PY)), VoxelDFMul(PZ, PZ)));
+    if (Radius.x <= 1.0e-6f) return VoxelLandLakeNone();
+    const float2 LandScale = VoxelDFDiv(VoxelDFAdd(PlanetRadius, LandHeightOffset), Radius);
+    return VoxelOceanLakeAtLandPoint(VoxelDFMul(PX, LandScale), VoxelDFMul(PY, LandScale), VoxelDFMul(PZ, LandScale));
+}
+
+// Stage WM3: the kept lake along a direction (planet frame, unit): the surface pass's per pixel
+// (the debug views' lake colour's own rule at the pixel's place).
+FVoxelLandLake VoxelOceanLakeAtDirection(float3 Dir)
+{
+    if (LandMode == 0u || (LandHasWater == 0u && OceanLakeLevels == 0u && LandHasWaterMap == 0u)) return VoxelLandLakeNone();
+    const float2 R = VoxelDFAdd(PlanetRadius, LandHeightOffset);
+    return VoxelOceanLakeAtLandPoint(VoxelDFMulFloat(R, Dir.x), VoxelDFMulFloat(R, Dir.y), VoxelDFMulFloat(R, Dir.z));
+}
+
+// A level about the land's sea level (m, the bake's) as cm over the ocean's sea sphere (which stands
+// SeaRadius - (PlanetRadius + LandHeightOffset) above it; none without SeaRadius).
+float VoxelOceanLevelOverSea(float LevelM)
+{
+    if (SeaRadius.x <= 0.0f) return 100.0f * LevelM;
+    const float2 Offset = VoxelDFSub(SeaRadius, VoxelDFAdd(PlanetRadius, LandHeightOffset));
+    return 100.0f * LevelM - (Offset.x + Offset.y);
+}
+
+// Stage WM3: the lake level for a sample that stands for an area ReachCm about lattice point
+// (X, Y, Z) (a static layer's texel, a far sphere's vertex): x the level (cm over the ocean's sea
+// sphere), y 1 where the point itself is a kept lake's (VoxelOceanLakeAt: its weight over 0), 0.5
+// where it isn't but a lake reaches one of eight points ReachCm round it (T1, T2: the tangents
+// there, unit; the highest such lake's), 0 none (x 0); z the lake's weight at the point itself (0
+// to 1: the debug views' lake colour is its weight at least a half). So a lake smaller than the
+// sample's area isn't missed.
+float3 VoxelOceanLakeNearAt(int X, int Y, int Z, float3 T1, float3 T2, float ReachCm)
+{
+    const FVoxelLandLake Here = VoxelOceanLakeAt(X, Y, Z);
+    if (Here.Weight > 0.0f) return float3(VoxelOceanLevelOverSea(Here.Level), 1.0f, Here.Weight);
+    if (!(ReachCm > 0.0f)) return float3(0.0f, 0.0f, 0.0f);
+    const float Steps = ReachCm / max(HalfFinest.x + HalfFinest.y, 1.0e-3f);
+    bool bFound = false;
+    float Best = 0.0f;
+    [loop]
+    for (int K = 0; K < 8; K++)
+    {
+        const float A = float(K) * 0.78539816339744831f;
+        const float3 O = (T1 * cos(A) + T2 * sin(A)) * Steps;
+        const FVoxelLandLake Near = VoxelOceanLakeAt(X + int(round(O.x)), Y + int(round(O.y)), Z + int(round(O.z)));
+        if (Near.Weight > 0.0f && (!bFound || Near.Level > Best))
+        {
+            Best = Near.Level;
+            bFound = true;
+        }
+    }
+    return bFound ? float3(VoxelOceanLevelOverSea(Best), 0.5f, 0.0f) : float3(0.0f, 0.0f, 0.0f);
 }
 
 // The terrain's depth below the sea sphere (cm, positive under water) at lattice point (X, Y, Z)

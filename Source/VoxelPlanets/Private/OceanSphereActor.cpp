@@ -410,6 +410,20 @@ void AOceanSphereActor::UpdateUnderwater()
     Params.Shore = ShoreRHI;
     Params.Probe = Surface.IsValid() ? Surface->GetProbeState() : nullptr;
     Params.ShoreMarginCm = Frame->ShoreMarginCm;
+    // Stage WM3: a camera over a lake's water is in that lake (the water map's lake at the camera, as
+    // the terrain's shaping and GetWaterAt take it): its level, over the ocean's sea sphere.
+    if (bHasCamera && Compositor.IsValid())
+    {
+        if (const TSharedPtr<const FVoxelTerrestrialDensity> Land = FVoxelTerrestrialDensity::Of(*Compositor))
+        {
+            const FVoxelLandWaterMapSample Here = Land->WaterMapAt(CameraPosition);
+            if (Here.Body >= 2u && Here.Inside > 0.0f)
+            {
+                Params.bLake = true;
+                Params.LakeLevelCm = (double)Here.Level * 100.0 + (Land->GetLandBake()->SeaRadius - Frame->Radius());
+            }
+        }
+    }
     UnderwaterExtension->SetFrame_GameThread(Params);
 }
 
@@ -1246,6 +1260,10 @@ void AOceanSphereActor::Tick(float DeltaTime)
     SCOPE_CYCLE_COUNTER(STAT_VoxelOceanActorTick);
     Super::Tick(DeltaTime);
     if (!bInitialized || !Surface.IsValid()) return;
+    // Stage P1k: the ocean's part of its planet's build frames, step by step (its first ticks set
+    // up its pages, cascades and rings).
+    APlanetActor* const BuildPlanet = Cast<APlanetActor>(GetOwner());
+    FPlanetSpawnPart BuildPart(BuildPlanet ? BuildPlanet->GetRunningSpawnTimeline() : nullptr, FPlanetSpawnTimeline::EPart::Ocean);
 
     if (UWorld* World = GetWorld())
     {
@@ -1259,20 +1277,47 @@ void AOceanSphereActor::Tick(float DeltaTime)
         }
     }
     APlanetTerrainActor* Terrain = FindTerrain();
-    if (Terrain != BoundTerrain.Get())
-        BindTerrain(Terrain);
-    UpdateWeatherSource();
-    UpdateShoreField();
-    UpdateLandCache(Terrain);
-    Surface->SetInputs(GatherInputs(Terrain));
-    UpdateCoastField();
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: terrain bind"));
+        if (Terrain != BoundTerrain.Get())
+            BindTerrain(Terrain);
+    }
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: weather source"));
+        UpdateWeatherSource();
+    }
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: shore field"));
+        UpdateShoreField();
+    }
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: land cache"));
+        UpdateLandCache(Terrain);
+    }
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: inputs"));
+        Surface->SetInputs(GatherInputs(Terrain));
+    }
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: coast field"));
+        UpdateCoastField();
+    }
     Surface->Tick(CameraPosition);
-    PublishWaveFrame();
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: wave frame"));
+        PublishWaveFrame();
+    }
 
     // The view from under water: every view decides for itself on the render thread.
-    UpdateUnderwater();
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: underwater"));
+        UpdateUnderwater();
+    }
     // The ocean's own pass (stage W3), with the rings this frame.
-    UpdateSurfacePass();
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean: surface pass"));
+        UpdateSurfacePass();
+    }
     TickPerfSweep();
     DrawQueryDebug();
     DrawWeatherDebug();

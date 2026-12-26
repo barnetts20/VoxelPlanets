@@ -85,6 +85,13 @@ struct FVoxelUnderwaterParams
     TSharedPtr<FVoxelOceanProbeState, ESPMode::ThreadSafe> Probe;
     double ShoreMarginCm = 0.0;
 
+    /** Stage WM3: the camera over a kept lake's water (the coarse water map's lake at the camera,
+     *  FVoxelTerrestrialDensity::WaterMapAt, WM2's rule): the water is that lake's, its surface
+     *  the sphere LakeLevelCm over the sea's (cm), calm (no waves), and the inland basins' test
+     *  doesn't apply. */
+    bool bLake = false;
+    double LakeLevelCm = 0.0;
+
     bool IsUsable() const { return Waves.Radius() > 0.0; }
 };
 

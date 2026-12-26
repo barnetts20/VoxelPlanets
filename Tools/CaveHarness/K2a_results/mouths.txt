@@ -1,0 +1,18 @@
+Valley-wall mouths at 50% (the default; run with CaveWallOpenShare=0.5), incision 20..160 m:
+  valley 0: 23.4 km^2 covered of 25.0, 11 openings (1153 texels)
+  valley 1: 25.0 km^2 covered of 25.0, 31 openings (1035 texels)
+  valley 2: 25.0 km^2 covered of 25.0, 17 openings (693 texels)
+openings: 59 over 73.4 km^2 covered: 804 per 1,000 km^2; by kind: 1:3 3:17 4:6 5:3 8:30
+
+Walls off (CaveWallOpenShare=0; an earlier build: walls' incision 20..80 m, detail without the ridges):
+  valley 0: 23.4 km^2 covered of 25.0, 10 openings (1197 texels)
+  valley 1: 25.0 km^2 covered of 25.0, 16 openings (1055 texels)
+  valley 2: 25.0 km^2 covered of 25.0, 7 openings (724 texels)
+openings: 33 over 73.4 km^2 covered: 449 per 1,000 km^2; by kind: 5:3 8:30
+
+Walls at 30%:
+  connectors 0.45 at 767 m; mouths open over 15% at 1023 m (30% in valley walls cut 20..160 m under the map height); cover 15 m (slope 0.40)
+  valley 0: 23.4 km^2 covered of 25.0, 10 openings (1152 texels)
+  valley 1: 25.0 km^2 covered of 25.0, 16 openings (993 texels)
+  valley 2: 25.0 km^2 covered of 25.0, 7 openings (682 texels)
+openings: 33 over 73.4 km^2 covered: 449 per 1,000 km^2; by kind: 5:3 8:30

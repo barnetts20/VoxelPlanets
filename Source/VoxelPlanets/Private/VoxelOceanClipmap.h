@@ -56,6 +56,9 @@ namespace VoxelOceanClipmap
     constexpr int32 SharedRows = 4;
     constexpr int32 LevelRows = 2;
     constexpr int32 InfoRows = SharedRows + LevelRows * MaxLevels;
+    /** The static layer's slices a level's slot holds (VOXEL_OCEAN_CLIP_STATIC_SLICES): four for
+     *  the shore, the fifth (stage W9b) the water's level and a lake's calm. */
+    constexpr int32 StaticSlices = 5;
     /** Stage W4c: the foam's fine history (VoxelOceanClip.usf, ClipFineFoamCS): at most this many
      *  levels (VOXEL_OCEAN_CLIP_FINE_MAX), at FineFactor times their resolution. */
     constexpr int32 FineMaxLevels = 4;

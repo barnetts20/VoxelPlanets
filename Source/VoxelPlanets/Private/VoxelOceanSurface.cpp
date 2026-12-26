@@ -1,5 +1,6 @@
 #include "VoxelOceanSurface.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "PlanetSpawnTimeline.h"
 #include "VoxelPlanets.h"
 #include "VoxelTerrainStats.h"
 #include "HAL/IConsoleManager.h"
@@ -512,9 +513,12 @@ void FVoxelOceanSurface::Tick(const FVector& Camera)
     TRACE_CPUPROFILER_EVENT_SCOPE(FVoxelOceanSurface::Tick);
     // The waves before anything drawn: a server has no pages but answers queries with the same
     // waves as every client. The weather needs the model; the model's reach follows the weather.
-    UpdateWaveModel();
-    UpdateWeather();
-    UpdateWaveModel();
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean surface: wave model and weather"));
+        UpdateWaveModel();
+        UpdateWeather();
+        UpdateWaveModel();
+    }
     if (!bAvailable || !Pages.IsValid()) return;
     // The FFT model's cascades at this tick of the ocean clock, ahead of this frame's drawing.
     // Stage W3w: at a fixed rate (GodotOceanWaves updates its cascades at 50 Hz): the clock held to
@@ -529,6 +533,7 @@ void FVoxelOceanSurface::Tick(const FVector& Camera)
         {
             const FVector4f FineFoam((float)FMath::Clamp(Inputs.Waves.FineFoamWhitecap, 0.0, 1.0), (float)VOS::FoamDecayRate(Inputs.Waves.FineFoamAmount),
                 (float)VOS::FoamGrowRate(Inputs.Waves.FineFoamAmount), (float)(VoxelOceanSpectrum::SlotCount - 1));
+            FPlanetSpawnStep BuildStep(TEXT("ocean surface: cascades"));
             Cascades->Update(VoxelOceanSpectrum::TickOf(WaveTime), WaveTime, FineFoam);
             CascadeTime = WaveTime;
             bCascadeTime = true;
@@ -550,15 +555,19 @@ void FVoxelOceanSurface::Tick(const FVector& Camera)
     }
 
     // (No spare buffer sets for tiles while the rings draw: stage W2.)
-    Pages->Flush(Pages->IsRingsOn() ? 0 : Settings.SpareBufferSets);
-    ApplyRewrites();
-    UpdateProbe(Camera);
+    {
+        FPlanetSpawnStep BuildStep(TEXT("ocean surface: flush, rewrites, probe"));
+        Pages->Flush(Pages->IsRingsOn() ? 0 : Settings.SpareBufferSets);
+        ApplyRewrites();
+        UpdateProbe(Camera);
+    }
 
     // Stage W2: the rings draw the surface whenever the wave clipmap runs (the FFT waves, in
     // compute); the tile pages only otherwise. Switching drops the other's mesh.
     const bool bRings = Pages->CanDrawRings() && FFTModel.IsValid() && Cascades.IsValid();
     if (bRings != Pages->IsRingsOn())
     {
+        FPlanetSpawnStep BuildStep(TEXT("ocean surface: rings made"));
         Pages->SetRings(bRings);
         if (Pages->IsRingsOn())
         {
@@ -575,8 +584,14 @@ void FVoxelOceanSurface::Tick(const FVector& Camera)
         SelectionBias = BiasRow();
         bHasSelectionCamera = true;
         Perf.Wait = 0;
-        UpdateMaterial();
-        Pages->UpdateRings(Camera, RingCull());
+        {
+            FPlanetSpawnStep BuildStep(TEXT("ocean surface: material"));
+            UpdateMaterial();
+        }
+        {
+            FPlanetSpawnStep BuildStep(TEXT("ocean surface: rings"));
+            Pages->UpdateRings(Camera, RingCull());
+        }
         LogPerf(Now);
         return;
     }

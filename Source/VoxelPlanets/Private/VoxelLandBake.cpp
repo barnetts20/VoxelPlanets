@@ -4,10 +4,13 @@
 #include "VoxelLandGPU.h"
 #include "VoxelLandClimate.h"
 #include "VoxelLandSolve.h"
+#include "VoxelBuildBudget.h"
+#include "CoreGlobals.h"
 #include "VoxelDensityGPU.h"
 #include "VoxelGPUCommon.h"
 #include "VoxelLandRelief.h"
 #include "VoxelLandSea.h"
+#include "VoxelLandWaterMap.h"
 #include "VoxelLandRivers.h"
 #include "VoxelLandRiverBuild.h"
 #include "VoxelNoiseTiles.h"
@@ -58,6 +61,17 @@ namespace VoxelShader
 
 #include "VoxelLandPlates.ush"
     };
+
+    /** WM1: the coarse water map's sampler on the CPU (VoxelLandWaterMap.ush with its inputs as
+     *  members; the file has no include guard for its functions, so the density's land sampler can
+     *  include it too, in the same unity translation unit). */
+    struct FVoxelLandWaterMapCPU
+    {
+        const uint32* LandWaterMap = nullptr;
+        const float* LandWaterLevel = nullptr;
+
+#include "VoxelLandWaterMap.ush"
+    };
 }
 
 DECLARE_GPU_STAT(VoxelLandBakeGPU);   // P1a: its own row in stat gpu
@@ -95,6 +109,16 @@ static TAutoConsoleVariable<int32> CVarVoxelLandSolveIterationCells(
 static TAutoConsoleVariable<int32> CVarVoxelLandSolveRouteAhead(
     TEXT("voxel.Land.SolveRouteAhead"), 1,
     TEXT("1: after the erosion solve, record the whole routing (lake levels, fill, drainage, lake labels, output) in one frame with fixed pass counts, checked when the fields come back (routing again by loops if a loop hadn't settled). 0: by loops, each waiting for its readback (several frames each)."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarVoxelLandPreparedBakes(
+    TEXT("voxel.Land.PreparedBakes"), 2,
+    TEXT("Stage P1m: finished bakes a host prepared ahead of their planets (VoxelLand::PrepareBake: Unified Universe's planets ahead of the camera) kept in memory until a planet takes one (each ~150 MB, with its fields on the GPU); past this, the oldest go first (they stay in the disk cache, as any eroded bake). 0: none kept (the disk cache alone)."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarVoxelLandPrepareKeepSeconds(
+    TEXT("voxel.Land.PrepareKeepSeconds"), 10.0f,
+    TEXT("Stage P1m: a bake being prepared ahead that its host stops asking for is dropped after this many seconds (its GPU work stops; asked for again, it starts over, or loads from the disk cache if it finished)."),
     ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarVoxelDebugLand(
@@ -339,6 +363,7 @@ namespace VoxelLandBakeDetail
         Bake->BuildRelief();
         Bake->BuildProvinceStats();
         Bake->BuildSeaConnected();
+        Bake->BuildWaterMap();
         // Checked here, on the worker (a scan of every cell).
         if (!VoxelLandCache::IsUsable(*Bake)) return nullptr;
         return Bake;
@@ -375,9 +400,12 @@ uint32 FVoxelTerrestrialSettings::GetSettingsHash() const
         PeakHeightScale, PeakSpacing, PeakDetailStrength, PeakDetailWavelength, HillHeightScale, HillSpacing, HillSwellHeight,
         HillSwellScale, HillDetailStrength, HillDetailWavelength, HillFoothillGrowth, PeakReliefFadeStart, PeakReliefFadeEnd,
         StrataHeightScale, StrataSpacing, StrataCoverage, StrataSwitchWidth, StrataFlatShare, StrataDetailStrength, StrataDetailWavelength,
-        RiverMinArea, RiverWidthScale, ValleyWidthScale, RiverDepthScale, FloodplainScale, LakeShoreBand, RiverMeander, RiverFalls })
+        RiverMinArea, RiverWidthScale, ValleyWidthScale, RiverDepthScale, FloodplainScale, LakeShoreBand, RiverMeander, RiverFalls,
+        CoastBandLimit, BeachSlopeScale, CoastMinSlope, BeachBand, CliffBand, CliffSlope, CliffRelief,
+        LakeShelfSlope, LakeShelfDepth, SeaShelfSlope, SeaShelfDepth })
         H = HashCombine(H, ::GetTypeHash(V));
     H = HashCombine(H, ::GetTypeHash(bCarveRivers));
+    H = HashCombine(H, ::GetTypeHash(bShapeCoasts));
     // FString's hash is found by argument-dependent lookup only (not at global scope).
     const FString NoiseSetName = PeakNoiseSet.TrimStartAndEnd();
     H = HashCombine(H, GetTypeHash(NoiseSetName));
@@ -507,6 +535,79 @@ void FVoxelLandBake::BuildSeaConnected()
     SeaCells = Stats.SeaCells;
     SeaRegions = Stats.SeaRegions;
     BasinRegions = Stats.BasinRegions;
+}
+
+void FVoxelLandBake::BuildWaterMap()
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(FVoxelLandBake::BuildWaterMap);
+    WaterMap.Reset();
+    WaterBodyLevel.Reset();
+    WaterMapLakes = 0;
+    WaterMapNearCells = 0;
+    WaterMapSeconds = 0.0;
+    if (N <= 0 || Height.Num() != NumCells() || Attr.Num() != NumCells()) return;
+    static_assert(VoxelLandWaterMap::ReachCells == VOXEL_LAND_WATER_MAP_REACH_CELLS, "VoxelLandWaterMap.h and .ush disagree");
+    static_assert(VoxelLandWaterMap::Units == VOXEL_LAND_WATER_MAP_UNITS, "VoxelLandWaterMap.h and .ush disagree");
+    const double Start = FPlatformTime::Seconds();
+    TArray<uint32> LakeCells;
+    TArray<float> LakeLevels;
+    LakeCells.Reserve(Lakes.Num());
+    LakeLevels.Reserve(Lakes.Num());
+    for (const FVoxelLandLake& Lake : Lakes)
+    {
+        LakeCells.Add(Lake.Cell);
+        LakeLevels.Add(Lake.Level);
+    }
+    std::vector<uint32_t> Cells;
+    std::vector<float> Levels;
+    const bool bWater = Water.Num() == NumCells();
+    // (The two propagations, inside the bodies and on the land, on two workers.)
+    const VoxelLandWaterMap::FStats Stats = VoxelLandWaterMap::Build(N, Pad, Height.GetData(), Attr.GetData(), SeaBit,
+        bWater ? Water.GetData() : nullptr, LakeCells.GetData(), LakeLevels.GetData(), LakeCells.Num(), Cells, Levels,
+        [](auto&& A, auto&& B)
+        {
+            ParallelFor(2, [&](int32 Which)
+                {
+                    if (Which == 0) A();
+                    else B();
+                }, EParallelForFlags::BackgroundPriority);
+        });
+    WaterMap.SetNumUninitialized((int32)Cells.size());
+    FMemory::Memcpy(WaterMap.GetData(), Cells.data(), Cells.size() * sizeof(uint32));
+    WaterBodyLevel.SetNumUninitialized((int32)Levels.size());
+    FMemory::Memcpy(WaterBodyLevel.GetData(), Levels.data(), Levels.size() * sizeof(float));
+    WaterMapLakes = Stats.Lakes;
+    WaterMapNearCells = Stats.NearCells;
+    WaterMapSeconds = FPlatformTime::Seconds() - Start;
+    if (Stats.Unnamed > 0 || Stats.Dropped > 0)
+    {
+        UE_LOG(LogVoxelPlanets, Warning, TEXT("[VoxelLand] The water map of bake %08x found %d lakes no kept lake names (%d past the 16-bit ids, left dry)."),
+            Key, Stats.Unnamed, Stats.Dropped);
+    }
+}
+
+FVoxelLandWaterMapSample FVoxelLandBake::SampleWaterMap(const FVector& BakePoint) const
+{
+    FVoxelLandWaterMapSample Out;
+    // No body: minus the reach, as the shaders' sampler gives it (VoxelLandWaterMapNone).
+    if (N > 0)
+        Out.Distance = -(float)(VoxelLandWaterMap::ReachCells * 0.5 * UE_DOUBLE_PI * SeaRadius * 0.01 / N);
+    if (N <= 0 || WaterMap.Num() != NumCells() || WaterBodyLevel.Num() < (int32)VoxelLandWaterMap::BodyLake0 || BakePoint.IsNearlyZero())
+        return Out;
+    const FVector P = BakePoint.GetSafeNormal();
+    VoxelShader::FVoxelLandWaterMapCPU Map;
+    Map.LandWaterMap = WaterMap.GetData();
+    Map.LandWaterLevel = WaterBodyLevel.GetData();
+    const VoxelShader::FVoxelLandWaterMapCPU::FVoxelLandWaterMapSample S = Map.VoxelLandWaterMapAt(
+        VoxelShader::float3((float)P.X, (float)P.Y, (float)P.Z), (uint32)N, (uint32)Pad, (float)(SeaRadius * 0.01));
+    // (Every body in the map has a level: BuildWaterMap makes the table with the map.)
+    Out.Body = S.Body;
+    Out.Level = S.Level;
+    Out.Distance = S.Distance;
+    Out.Inside = S.Inside;
+    Out.Weight = S.Weight;
+    Out.Gradient = FVector3f(S.Gradient.x, S.Gradient.y, S.Gradient.z);
+    return Out;
 }
 
 float FVoxelLandBake::ProvinceThreshold(double Coverage) const
@@ -2168,6 +2269,7 @@ namespace VoxelLandCache
         Bake->BuildRelief();
         Bake->BuildProvinceStats();
         Bake->BuildSeaConnected();
+        Bake->BuildWaterMap();
         if (!IsUsable(*Bake))
         {
             UE_LOG(LogVoxelPlanets, Warning, TEXT("[VoxelLand] Cache file %s holds an invalid bake; baking again."), *Path);
@@ -2505,10 +2607,12 @@ namespace VoxelLandBakeDetail
     /** Render thread, once a frame after the plate pass: reads the threshold back, runs the
      *  solve's next passes, and sets the job's status when the solve is done or failed. The
      *  buffers are released either way. */
-    void TickSolve(FRHICommandListImmediate& RHICmdList, FVoxelLandBakeJob& Job)
+    void TickSolve(FRHICommandListImmediate& RHICmdList, FVoxelLandBakeJob& Job, VoxelBuildBudget::FScope* Budget = nullptr, float Scale = 1.0f)
     {
         TRACE_CPUPROFILER_EVENT_SCOPE_STR("VoxelLandBake::TickSolve");
         if (Job.Status.load(std::memory_order_acquire) != 0 || !Job.Solve.IsValid()) return;
+        // Stage P1m: a background bake's share of the solve's work this frame.
+        Job.Solve->WorkScale.store(Scale, std::memory_order_relaxed);
         if (!Job.bThresholdRead && Job.ThresholdReadback.IsValid() && Job.ThresholdReadback->IsReady())
         {
             const void* Source = Job.ThresholdReadback->Lock((uint32)sizeof(float));
@@ -2530,6 +2634,8 @@ namespace VoxelLandBakeDetail
         Fields.Attr = Job.Attr;
         Fields.Form = Job.Form;
         Job.Solve->Tick(RHICmdList, Fields);
+        if (Budget && Job.Solve->DidScaledWork())
+            Budget->MarkScaled(Scale);
         const int32 SolveStatus = Job.Solve->Status.load(std::memory_order_acquire);
         if (SolveStatus < 0 || (SolveStatus > 0 && !Job.bThresholdRead && !Job.ThresholdReadback.IsValid()))
         {
@@ -2682,12 +2788,18 @@ void FVoxelLandBaker::Tick()
             StartCpu();
             break;
         }
-        // One compute step per frame (the field chunks are sized by voxel.Land.BakeCellsPerFrame).
+        // Stage P1m: a background bake waits out a frame while an overspend is paid back.
+        if (bBudgeted && !VoxelBuildBudget::CanDispatch())
+            break;
+        // One compute step per frame (the field chunks are sized by voxel.Land.BakeCellsPerFrame,
+        // a background bake's by its share of the budget when it started).
         const int32 Step = GpuStep++;
         TSharedPtr<FVoxelLandBakeJob, ESPMode::ThreadSafe> InJob = Job;
-        ENQUEUE_RENDER_COMMAND(VoxelLandBakeStep)([InJob, Step](FRHICommandListImmediate& RHICmdList)
+        const bool bTimed = bBudgeted;
+        ENQUEUE_RENDER_COMMAND(VoxelLandBakeStep)([InJob, Step, bTimed](FRHICommandListImmediate& RHICmdList)
             {
                 TRACE_CPUPROFILER_EVENT_SCOPE_STR("RT VoxelLandBakeStep");
+                VoxelBuildBudget::FScope Budget(RHICmdList, bTimed);
                 RunStep(RHICmdList, *InJob, Step);
             });
         if (GpuStep >= GpuSteps)
@@ -2700,11 +2812,18 @@ void FVoxelLandBaker::Tick()
         const int32 Status = Job->Status.load(std::memory_order_acquire);
         if (Status == 0)
         {
+            // Stage P1m: a background bake's solve, to the budget (its steps and loops scaled; a
+            // frame skipped while an overspend is paid back: its readbacks wait for the next).
+            if (bBudgeted && !VoxelBuildBudget::CanDispatch())
+                break;
+            const bool bTimed = bBudgeted;
+            const float Scale = bBudgeted ? VoxelBuildBudget::Scale() : 1.0f;
             TSharedPtr<FVoxelLandBakeJob, ESPMode::ThreadSafe> InJob = Job;
-            ENQUEUE_RENDER_COMMAND(VoxelLandSolveTick)([InJob](FRHICommandListImmediate& RHICmdList)
+            ENQUEUE_RENDER_COMMAND(VoxelLandSolveTick)([InJob, bTimed, Scale](FRHICommandListImmediate& RHICmdList)
                 {
                     TRACE_CPUPROFILER_EVENT_SCOPE_STR("RT VoxelLandSolveTick");
-                    TickSolve(RHICmdList, *InJob);
+                    VoxelBuildBudget::FScope Budget(RHICmdList, bTimed);
+                    TickSolve(RHICmdList, *InJob, &Budget, Scale);
                 });
             break;
         }
@@ -2788,6 +2907,7 @@ void FVoxelLandBaker::Tick()
                 Bake->BuildRelief();
                 Bake->BuildProvinceStats();
                 Bake->BuildSeaConnected();
+                Bake->BuildWaterMap();
                 Bake->Rivers = Rivers;
                 return VoxelLandCache::IsUsable(*Bake) ? Bake : nullptr;
             });
@@ -2835,11 +2955,20 @@ void FVoxelLandBaker::StartGpu()
     Job = MakeShared<FVoxelLandBakeJob, ESPMode::ThreadSafe>();
     Job->Inputs = VoxelLandBakeDetail::MakeInputs(Settings, SeaRadius, Key);
     Job->CellsPerStep = FMath::Max(CVarVoxelLandBakeCellsPerFrame.GetValueOnGameThread(), 4096);
+    // Stage P1m: a background bake's plate pass in chunks its share of the budget (at least 64k
+    // cells: the chunks' count is fixed from here).
+    if (bBudgeted && VoxelBuildBudget::IsOn())
+        Job->CellsPerStep = FMath::Clamp((int32)((double)Job->CellsPerStep * (double)VoxelBuildBudget::Scale()), FMath::Min(1 << 16, Job->CellsPerStep), Job->CellsPerStep);
     {
         // The tan table the sampler uses, for the solve's cell directions.
         const TSharedPtr<FVoxelLandBake, ESPMode::ThreadSafe> Grid = VoxelLandBakeDetail::MakeBake(Job->Inputs);
         VoxelLandSolve::FSettings SolveSettings = VoxelLandBakeDetail::MakeSolveSettings(Settings, Job->Inputs, Grid->TanTable);
         SolveSettings.bErode = bErode;
+        // Stage P1m: the routing recorded ahead is the whole routing in one frame; a background
+        // bake routes by loops (the same fixed point, the drainage exact either way: S1), over
+        // more, budgeted frames.
+        if (bBudgeted && VoxelBuildBudget::IsOn())
+            SolveSettings.bRouteAhead = false;
         Job->bErode = SolveSettings.bErode;
         Job->Solve = MakeUnique<VoxelLandSolve::FJob>(MoveTemp(SolveSettings));
     }
@@ -2887,9 +3016,14 @@ void FVoxelLandBaker::Finish(TSharedPtr<FVoxelLandBake, ESPMode::ThreadSafe> Bak
     if (!Bake->bFromCache)
         Bake->BakeSeconds = FPlatformTime::Seconds() - StartSeconds;
     Result = Bake;
-    UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Bake %08x ready (%s, %.2f s): 6 x %d^2 cells, heights %.0f .. %.0f m, crust threshold %.4f; %d sea cells in %d sea regions, %d inland basins below sea level."),
+    UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Bake %08x ready (%s, %.2f s): 6 x %d^2 cells, heights %.0f .. %.0f m, crust threshold %.4f; %d sea cells in %d sea regions, %d inland basins below sea level; water map: %d lakes, %d land cells near a body (%.2f s)."),
         Bake->Key, Bake->bFromCache ? TEXT("from the cache") : TEXT("baked"), FPlatformTime::Seconds() - StartSeconds,
-        Bake->N, Bake->MinHeight, Bake->MaxHeight, Bake->CrustThreshold, Bake->SeaCells, Bake->SeaRegions, Bake->BasinRegions);
+        Bake->N, Bake->MinHeight, Bake->MaxHeight, Bake->CrustThreshold, Bake->SeaCells, Bake->SeaRegions, Bake->BasinRegions,
+        Bake->WaterMapLakes, Bake->WaterMapNearCells, Bake->WaterMapSeconds);
+
+    // Stage P1m: what a background bake's GPU work cost a frame.
+    if (bBudgeted && !Bake->bFromCache && VoxelBuildBudget::IsOn())
+        UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Bake %08x baked in the background: %s."), Bake->Key, *VoxelBuildBudget::Describe());
 
     // Only eroded bakes are cached: a CPU or erosion-off bake would stand in for the real one.
     if (!Bake->bFromCache && Bake->bEroded && CVarVoxelLandCache.GetValueOnGameThread() != 0)
@@ -3319,6 +3453,10 @@ FVoxelLandShaderParameters VoxelLandGPU::GetParameters(FRDGBuilder& GraphBuilder
     Parameters.LandRiverWidthScale = 1.0f;
     Parameters.LandRiverValleyScale = 1.0f;
     Parameters.LandHasWater = 0;
+    Parameters.LandHasWaterMap = 0;
+    Parameters.LandWaterShapeA = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+    Parameters.LandWaterShapeB = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+    Parameters.LandWaterShelf = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
     Parameters.LandRiverCarve = 0.0f;
     Parameters.LandRiverDepthScale = 1.0f;
     Parameters.LandRiverFloodplainScale = 1.0f;
@@ -3503,6 +3641,31 @@ FVoxelLandShaderParameters VoxelLandGPU::GetParameters(FRDGBuilder& GraphBuilder
             Parameters.LandWater = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<float>(GraphBuilder, TEXT("Voxel.LandWaterNone"), TConstArrayView<float>()));
         }
         Parameters.LandHasWater = bWaterBound && Density.LandHasWater != 0 ? 1u : 0u;
+        // WM2: the coarse water map and its levels (uploaded once, kept with the bake's fields)
+        // when the density shapes the coasts.
+        const bool bWaterMap = Density.LandHasWaterMap != 0 && Bake->WaterMap.Num() == Bake->NumCells()
+            && Bake->WaterBodyLevel.Num() >= (int32)VOXEL_LAND_WATER_BODY_LAKE0;
+        if (bWaterMap && !Resource.WaterMap.IsValid())
+        {
+            Resource.WaterMap = GraphBuilder.ConvertToExternalBuffer(
+                VoxelGPUCommon::UploadStructuredBuffer(GraphBuilder, TEXT("Voxel.LandWaterMap"), MakeConstArrayView(Bake->WaterMap)));
+            Resource.WaterLevel = GraphBuilder.ConvertToExternalBuffer(
+                VoxelGPUCommon::UploadStructuredBuffer(GraphBuilder, TEXT("Voxel.LandWaterLevel"), MakeConstArrayView(Bake->WaterBodyLevel)));
+        }
+        if (bWaterMap && Resource.WaterMap.IsValid() && Resource.WaterLevel.IsValid())
+        {
+            Parameters.LandWaterMap = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Resource.WaterMap));
+            Parameters.LandWaterLevel = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Resource.WaterLevel));
+            Parameters.LandHasWaterMap = 1u;
+            Parameters.LandWaterShapeA = Density.LandWaterShapeA;
+            Parameters.LandWaterShapeB = Density.LandWaterShapeB;
+            Parameters.LandWaterShelf = Density.LandWaterShelf;
+        }
+        else
+        {
+            Parameters.LandWaterMap = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<uint32>(GraphBuilder, TEXT("Voxel.LandWaterMapNone"), TConstArrayView<uint32>()));
+            Parameters.LandWaterLevel = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<float>(GraphBuilder, TEXT("Voxel.LandWaterLevelNone"), TConstArrayView<float>()));
+        }
         // The noise pack: the peaks', detail, hills' and strata's sets (shared by the planets that
         // use it: uploaded once).
         const FVoxelLandNoiseSet* Noise = Density.LandNoise.Get();
@@ -3757,6 +3920,8 @@ FVoxelLandShaderParameters VoxelLandGPU::GetParameters(FRDGBuilder& GraphBuilder
     Parameters.LandRiverData = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<float>(GraphBuilder, TEXT("Voxel.LandRiverDataNone"), TConstArrayView<float>()));
     Parameters.LandNoise = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<uint32>(GraphBuilder, TEXT("Voxel.LandNoiseNone"), TConstArrayView<uint32>()));
     Parameters.LandWater = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<float>(GraphBuilder, TEXT("Voxel.LandWaterNone"), TConstArrayView<float>()));
+    Parameters.LandWaterMap = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<uint32>(GraphBuilder, TEXT("Voxel.LandWaterMapNone"), TConstArrayView<uint32>()));
+    Parameters.LandWaterLevel = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<float>(GraphBuilder, TEXT("Voxel.LandWaterLevelNone"), TConstArrayView<float>()));
     Parameters.LandClimate = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<FVector4f>(GraphBuilder, TEXT("Voxel.LandClimateNone"), TConstArrayView<FVector4f>()));
     return Parameters;
 }
@@ -3824,4 +3989,145 @@ FVoxelLandDebugParameters VoxelLandGPU::GetDebugParameters(FRDGBuilder& GraphBui
     Parameters.LandAttr = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<uint32>(GraphBuilder, TEXT("Voxel.LandAttrNone"), TConstArrayView<uint32>()));
     Parameters.LandPlates = GraphBuilder.CreateSRV(VoxelGPUCommon::UploadStructuredBuffer<float>(GraphBuilder, TEXT("Voxel.LandPlatesNone"), TConstArrayView<float>()));
     return Parameters;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage P1m (D-310): bakes prepared ahead of their planets
+// ---------------------------------------------------------------------------------------------
+
+namespace VoxelLandPrepareDetail
+{
+    struct FEntry
+    {
+        TSharedPtr<FVoxelLandBaker> Baker;
+        uint64 AskedFrame = 0;
+        int32 AskedOrder = 0;
+        double AskedAt = 0.0;
+        double DoneAt = 0.0;
+    };
+
+    // Game thread. Never destructed (a baker's release goes through the render thread, gone at
+    // exit): ReleasePreparedBakes empties it when a world ends.
+    static TMap<uint32, FEntry>& Entries()
+    {
+        static TMap<uint32, FEntry>* M = new TMap<uint32, FEntry>();
+        return *M;
+    }
+    static uint64 OrderFrame = 0;
+    static int32 NextOrder = 0;
+    static uint64 TickedFrame = 0;
+}
+
+uint32 VoxelLand::PrepareBake(const FVoxelTerrestrialSettings& InSettings, double SeaRadius)
+{
+    using namespace VoxelLandPrepareDetail;
+    check(IsInGameThread());
+    const uint32 Key = BakeKey(InSettings, SeaRadius);
+    if (OrderFrame != GFrameCounter)
+    {
+        OrderFrame = GFrameCounter;
+        NextOrder = 0;
+    }
+    FEntry& E = Entries().FindOrAdd(Key);
+    if (!E.Baker.IsValid())
+    {
+        E.Baker = MakeShared<FVoxelLandBaker>(InSettings, SeaRadius);
+        E.Baker->SetBudgeted(true);
+        UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Preparing bake %08x ahead of its planet (sea radius %.0f km, 6 x %d^2 cells; in the background, %s)."),
+            Key, SeaRadius * 1.0e-5, BakeResolutionFor(InSettings), VoxelBuildBudget::IsOn() ? TEXT("budgeted") : TEXT("unbudgeted: voxel.Planet.BuildGpuMs 0"));
+    }
+    E.AskedFrame = GFrameCounter;
+    E.AskedOrder = NextOrder++;
+    E.AskedAt = FPlatformTime::Seconds();
+    return Key;
+}
+
+void VoxelLand::TickPreparedBakes()
+{
+    using namespace VoxelLandPrepareDetail;
+    check(IsInGameThread());
+    if (TickedFrame == GFrameCounter) return;
+    TickedFrame = GFrameCounter;
+    TMap<uint32, FEntry>& M = Entries();
+    if (M.Num() == 0) return;
+    const double Now = FPlatformTime::Seconds();
+    const double KeepS = FMath::Max((double)CVarVoxelLandPrepareKeepSeconds.GetValueOnGameThread(), 0.0);
+
+    // Unfinished and no longer asked for: dropped (its GPU work stops).
+    for (auto It = M.CreateIterator(); It; ++It)
+    {
+        FEntry& E = It.Value();
+        if (!E.Baker.IsValid()) { It.RemoveCurrent(); continue; }
+        if (!E.Baker->IsDone() && Now - E.AskedAt > KeepS)
+        {
+            UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Prepared bake %08x dropped unfinished (%.0f%%): no longer asked for."), It.Key(), 100.0f * E.Baker->GetProgress());
+            It.RemoveCurrent();
+        }
+    }
+
+    // One unfinished bake advances at a time: the most wanted of those asked this frame or the
+    // last (a host that asks after this tick in its frame still counts).
+    uint32 Best = 0;
+    const FEntry* BestEntry = nullptr;
+    for (const TPair<uint32, FEntry>& It : M)
+    {
+        const FEntry& E = It.Value;
+        if (E.Baker->IsDone() || E.AskedFrame + 1 < GFrameCounter) continue;
+        if (!BestEntry || E.AskedFrame > BestEntry->AskedFrame || (E.AskedFrame == BestEntry->AskedFrame && E.AskedOrder < BestEntry->AskedOrder))
+        {
+            Best = It.Key;
+            BestEntry = &E;
+        }
+    }
+    if (BestEntry)
+    {
+        FEntry& E = M.FindChecked(Best);
+        E.Baker->SetBudgeted(true);
+        E.Baker->Tick();
+        if (E.Baker->IsDone())
+        {
+            E.DoneAt = Now;
+            UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Prepared bake %08x ready for its planet (%s)."), Best, E.Baker->GetSource());
+        }
+    }
+
+    // Finished ones past voxel.Land.PreparedBakes: the oldest go (the disk cache keeps them).
+    const int32 Keep = FMath::Max(CVarVoxelLandPreparedBakes.GetValueOnGameThread(), 0);
+    for (;;)
+    {
+        int32 Done = 0;
+        uint32 Oldest = 0;
+        double OldestAt = 1.0e300;
+        for (const TPair<uint32, FEntry>& It : M)
+        {
+            if (!It.Value.Baker->IsDone()) continue;
+            Done++;
+            if (It.Value.DoneAt < OldestAt) { OldestAt = It.Value.DoneAt; Oldest = It.Key; }
+        }
+        if (Done <= Keep) break;
+        M.Remove(Oldest);
+    }
+}
+
+TSharedPtr<FVoxelLandBaker> VoxelLand::TakePreparedBaker(uint32 Key)
+{
+    using namespace VoxelLandPrepareDetail;
+    check(IsInGameThread());
+    FEntry E;
+    if (!Entries().RemoveAndCopyValue(Key, E)) return nullptr;
+    return E.Baker;
+}
+
+float VoxelLand::PreparedBakeProgress(uint32 Key)
+{
+    using namespace VoxelLandPrepareDetail;
+    const FEntry* E = Entries().Find(Key);
+    return E && E->Baker.IsValid() ? E->Baker->GetProgress() : -1.0f;
+}
+
+void VoxelLand::ReleasePreparedBakes()
+{
+    using namespace VoxelLandPrepareDetail;
+    check(IsInGameThread());
+    Entries().Reset();
 }

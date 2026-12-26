@@ -26,8 +26,8 @@ namespace VoxelShader
 
     /** The land bake's sampler on the CPU: VoxelLandSample.ush and VoxelLandGully.ush (with
      *  VoxelLandHills.ush, VoxelLandNoise.ush and VoxelLandPeaks.ush) with the shader's buffers
-     *  and constants as members (the GPU runs the same code); and the caves (VoxelLandCaves.ush,
-     *  K1), their constants the base's members (FVoxelCaveConstants, the shaders' names). */
+     *  and constants as members (the GPU runs the same code); and the caves (VoxelLandCaves.ush),
+     *  their constants the base's members (FVoxelCaveConstants, the shaders' names). */
     struct FVoxelLandSamplerCPU : public FVoxelCaveConstants
     {
         const float* LandHeight = nullptr;
@@ -119,6 +119,15 @@ namespace VoxelShader
         float LandRiverValleyScale = 1.0f;
         const float* LandWater = nullptr;
         uint LandHasWater = 0;
+        // WM2: the coarse water map and the coasts' shaping (VoxelLandWaterMap.ush,
+        // VoxelLandCoastShape.ush).
+        const uint32* LandWaterMap = nullptr;
+        const float* LandWaterLevel = nullptr;
+        uint LandHasWaterMap = 0;
+        float LandDetailAmplitude = 0.0f;   // cm (the coast surface's detail; the density adds the sample's own)
+        float4 LandWaterShapeA = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 LandWaterShapeB = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 LandWaterShelf = float4(0.0f, 0.0f, 0.0f, 0.0f);
         float LandRiverCarve = 0.0f;
         float LandRiverDepthScale = 1.0f;
         float LandRiverFloodplainScale = 1.0f;
@@ -213,12 +222,15 @@ namespace VoxelShader
         float LandPolarDuneM = 0.0f;
         float LandPolarDuneMean = 0.0f;
         float LandPolarDuneFade = 0.0f;
-        // K1: the cave bake (VoxelLandCaves.ush VOXEL_CAVE_WORD; read when CaveOn).
+        // The cave bake (VoxelLandCaves.ush VOXEL_CAVE_WORD; read when CaveOn).
         const uint* CaveBake = nullptr;
 
 #include "VoxelLandSample.ush"
 #include "VoxelLandGully.ush"
 #include "VoxelLandCaves.ush"
+// WM2 (the map's file has no guard: VoxelLandBake.cpp's own sampler includes it too).
+#include "VoxelLandWaterMap.ush"
+#include "VoxelLandCoastShape.ush"
     };
 }
 
@@ -255,6 +267,10 @@ namespace VoxelTerrestrialDensityDetail
      *  generators were split (FVoxelNoiseSurfaceDensity). */
     constexpr float LandWarpRidgeGain = 2.0f;
     constexpr float LandWarpSlopeDamping = 3.0f;
+
+    /** WM2: a sample farther than this (m) from the body's level, after the shelf, keeps its
+     *  surface (the coast surface can't put it in the shaping's band; WM0 measured the cost). */
+    constexpr float CoastGateM = 60.0f;
 }
 
 FVoxelTerrestrialDensity::FVoxelTerrestrialDensity(const FVoxelTerrestrialSettings& InLand, TSharedPtr<const FVoxelLandBake, ESPMode::ThreadSafe> InBake,
@@ -716,6 +732,20 @@ FVoxelTerrestrialDensity::FVoxelTerrestrialDensity(const FVoxelTerrestrialSettin
     LandRiverMeander = (float)FMath::Max(InLand.RiverMeander, 0.0);
     LandRiverFalls = (float)FMath::Clamp(InLand.RiverFalls, 0.0, 1.4);
     LandHasWater = InLand.bCarveRivers && LandBake->Water.Num() == LandBake->NumCells() ? 1u : 0u;
+    // WM2: the coasts' shaping by the bake's water map (Design/WaterMap.md). It replaces the lakes'
+    // shore bench (its band 0: the bed stays, the carve's).
+    LandHasWaterMap = InLand.bShapeCoasts && LandBake->WaterMap.Num() == LandBake->NumCells()
+        && LandBake->WaterBodyLevel.Num() >= (int32)VOXEL_LAND_WATER_BODY_LAKE0 ? 1u : 0u;
+    if (LandHasWaterMap != 0u)
+    {
+        LandLakeShoreBand = 0.0f;
+        LandWaterShapeA = FVector4f((float)FMath::Clamp(InLand.BeachSlopeScale, 0.0, 1.0), (float)FMath::Max(InLand.CoastMinSlope, 0.001),
+            (float)FMath::Max(InLand.BeachBand, 10.0), (float)FMath::Max(InLand.CliffBand, 5.0));
+        LandWaterShapeB = FVector4f((float)FMath::Max(InLand.CliffSlope, 0.01), (float)FMath::Max(InLand.CliffRelief, 0.0),
+            (float)(FMath::Max(InLand.CoastBandLimit, 2.0) * 100.0), VoxelTerrestrialDensityDetail::CoastGateM);
+        LandWaterShelf = FVector4f((float)FMath::Max(InLand.LakeShelfSlope, 0.0), (float)FMath::Max(InLand.LakeShelfDepth, 0.0),
+            (float)FMath::Max(InLand.SeaShelfSlope, 0.0), (float)FMath::Max(InLand.SeaShelfDepth, 0.0));
+    }
 
     BuildLandSampler();
     BuildCaves(InLand);
@@ -755,10 +785,13 @@ void FVoxelTerrestrialDensity::BuildCaves(const FVoxelTerrestrialSettings& InLan
     }
     if (CaveConstants.CaveOn != 0u)
     {
-        UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Caves: %u cells of %.0f m a bake cell, %u levels %.0f m apart; karst above province %.3f (%.0f%% of the land)%s; meshed %.0f m deep to %.1f m cells; closed from %.1f m cells."),
-            CaveConstants.CaveCellsPerBake, CaveConstants.CaveCellM, CaveConstants.CaveLevels, CaveConstants.CaveLevelM,
+        UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelLand] Caves: %u cells of %.0f m a bake cell, up to %u levels %.0f m apart; karst above province %.3f (%.0f%% of the land)%s; passages every %.0f m, %.1f m half-wide; caverns r %.0f / %.0f / %.0f m; entrances per %.0f m; meshed %.0f m deep to %.1f m cells; closed from %.1f m cells."),
+            CaveConstants.CaveCellsPerBake, CaveConstants.CaveCellM, CaveConstants.CaveLevelsMax, CaveConstants.CaveLevelM,
             0.5f * (CaveConstants.CaveKarstLo + CaveConstants.CaveKarstHi), 100.0 * FMath::Clamp(InLand.Caves.KarstCoverage, 0.0, 1.0),
-            CaveConstants.CaveKarstLo > 1.0f ? TEXT(" (no province: no karst)") : TEXT(""), CaveConstants.CaveDepthM, CaveConstants.CaveDeepCellM,
+            CaveConstants.CaveKarstLo > 1.0f ? TEXT(" (no province: no karst)") : TEXT(""),
+            CaveConstants.CavePassageCells * CaveConstants.CaveCellM, CaveConstants.CavePassageWidthM,
+            CaveConstants.CaveCavernRadius0, CaveConstants.CaveCavernRadius1, CaveConstants.CaveCavernRadius2,
+            CaveConstants.CaveEntranceCells * CaveConstants.CaveCellM, CaveConstants.CaveDepthM, CaveConstants.CaveDeepCellM,
             CaveConstants.CaveMaxRadiusM);
     }
     VoxelShader::FVoxelLandSamplerCPU& Sampler = *LandSampler;
@@ -808,8 +841,11 @@ TSharedPtr<FVoxelLandCaveBake, ESPMode::ThreadSafe> FVoxelTerrestrialDensity::Ma
             return (float)((At(J0, K0) * (1.0 - FX) + At(J0 + 1, K0) * FX) * (1.0 - FY) + (At(J0, K0 + 1) * (1.0 - FX) + At(J0 + 1, K0 + 1) * FX) * FY);
         };
 
-    // Each cell's centre through the warp (as LandSurfaceAt warps): the height, drainage, relief
-    // and province there.
+    // Each cell's centre: the land's height there with a one-cell footprint (K2a: the bake misses
+    // the land's hills' and peaks' valleys and ridges by hundreds of metres, which put levels in
+    // the air and caverns in hillsides), and the drainage, relief and province through the warp
+    // (as LandSurfaceAt warps).
+    const double CellFootprint = VoxelLand::CellArc(Bake.SeaRadius, BakeN);
     ParallelFor(6 * Side, [&](int32 Row)
         {
             const int32 Face = Row / Side;
@@ -836,7 +872,8 @@ TSharedPtr<FVoxelLandCaveBake, ESPMode::ThreadSafe> FVoxelTerrestrialDensity::Ma
                 const FVoxelLandSamplerCPU::FVoxelLandBakeSample Sample = Sampler.VoxelLandBakeSampleDF(ToDoubleFloat(Q.X), ToDoubleFloat(Q.Y), ToDoubleFloat(Q.Z), true);
                 const float Province = bProvince ? ProvinceAt(Q.GetSafeNormal()) : 0.0f;
                 const int32 Cell = Face * Side * Side + (k + Pad) * Side + i;
-                Words[2 * Cell] = asuint(Sample.Height);
+                const double LandCm = LandSurfaceAt(SurfacePoint, FMath::Max(CellFootprint, MinFootprint), nullptr);
+                Words[2 * Cell] = asuint((float)((LandCm - LandHeightOffset) * 0.01));
                 Words[2 * Cell + 1] = Sampler.VoxelCavePackWord(0.0f, Sample.Flow, Sample.Relief, Province);
             }
         });
@@ -892,11 +929,6 @@ void FVoxelTerrestrialDensity::SampleRange(const FSampleInput& Input, int32 Begi
     const double Band = FMath::Max(Footprint, MinFootprint);
     const float FootprintM = (float)(Band * 0.01);
     const bool bCaves = Sampler.CaveOn != 0u && FootprintM < Sampler.CaveMaxRadiusM;
-    // The last region gathered (a cave cell and 32 m of altitude) and its list.
-    constexpr float BandM = 32.0f;
-    FVoxelLandSamplerCPU::FVoxelCaveRegion Region{};
-    FVoxelLandSamplerCPU::FVoxelCaveList List{};
-    bool bList = false;
     for (int32 i = Begin; i < End; i++)
     {
         const FVector Position = Input.GetPosition(i);
@@ -918,23 +950,133 @@ void FVoxelTerrestrialDensity::SampleRange(const FSampleInput& Input, int32 Begi
             {
                 const FVoxelLandSamplerCPU::FVoxelCaveSample S = Sampler.VoxelCaveSampleDF(ToDoubleFloat(Position.X), ToDoubleFloat(Position.Y), ToDoubleFloat(Position.Z),
                     ToDoubleFloat(Len), ToDoubleFloat(LandSampleRadius), LandM, BakeM, FootprintM);
-                if (!Sampler.VoxelCaveSkip(S))
-                {
-                    if (!bList || S.Face != List.Face || S.IU != List.OU || S.IV != List.OV || S.Z < Region.ZMin || S.Z > Region.ZMax)
-                    {
-                        const float Z0 = FMath::FloorToFloat(S.Z / BandM) * BandM;
-                        Region = Sampler.VoxelCaveCellRegion(S, Z0, Z0 + BandM);
-                        List = Sampler.VoxelCaveGather(Region);
-                        bList = true;
-                    }
-                    Density = Sampler.VoxelCaveCarve(Density, Sampler.VoxelCaveEvaluate(List, S).Distance, 100.0f);
-                }
+                Density = Sampler.VoxelCaveCarve(Density, Sampler.VoxelCaveDistance(S).Distance, 100.0f);
             }
         }
         DensityOut[i] = Density;
     }
 }
 
+
+float FVoxelTerrestrialDensity::CaveDistanceAt(const FVector& Position, double Footprint, float& OutLandM) const
+{
+    using namespace VoxelShader;
+    using VoxelTerrestrialDensityDetail::ToDoubleFloat;
+    FVoxelLandSamplerCPU& Sampler = *LandSampler;
+    OutLandM = 0.0f;
+    const double Len = Position.Size();
+    if (Len <= 1e-12) return VOXEL_CAVE_FAR;
+    const double Band = FMath::Max(Footprint, MinFootprint);
+    float BakeM = 0.0f;
+    const double Height = LandSurfaceAt(Position * (LandSampleRadius / Len), Band, nullptr, &BakeM);
+    OutLandM = (float)((Height - LandHeightOffset) * 0.01);
+    if (Sampler.CaveOn == 0u) return VOXEL_CAVE_FAR;
+    const FVoxelLandSamplerCPU::FVoxelCaveSample S = Sampler.VoxelCaveSampleDF(ToDoubleFloat(Position.X), ToDoubleFloat(Position.Y), ToDoubleFloat(Position.Z),
+        ToDoubleFloat(Len), ToDoubleFloat(LandSampleRadius), OutLandM, BakeM, (float)(Band * 0.01));
+    return Sampler.VoxelCaveDistance(S).Distance;
+}
+
+void FVoxelTerrestrialDensity::FindCaveEntrances(const FVector& Point, double RadiusM, TArray<FVoxelCaveEntrance>& Out) const
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(FVoxelTerrestrialDensity::FindCaveEntrances);
+    using namespace VoxelShader;
+    using VoxelTerrestrialDensityDetail::ToDoubleFloat;
+    Out.Reset();
+    FVoxelLandSamplerCPU& Sampler = *LandSampler;
+    const double Len = Point.Size();
+    if (Sampler.CaveOn == 0u || Len <= 1e-12 || !LandBake.IsValid()) return;
+    const FVector Dir0 = Point / Len;
+    // The point's cave cell, on its face (the sample on the sea-level sphere).
+    const FVector P0 = Dir0 * LandSampleRadius;
+    const FVoxelLandSamplerCPU::FVoxelCaveSample S0 = Sampler.VoxelCaveSampleDF(ToDoubleFloat(P0.X), ToDoubleFloat(P0.Y), ToDoubleFloat(P0.Z),
+        ToDoubleFloat(LandSampleRadius), ToDoubleFloat(LandSampleRadius), 0.0f, 0.0f, 1.0f);
+    const int32 L = FMath::Max((int32)Sampler.CaveEntranceCells, 1);
+    const double CellM = FMath::Max((double)Sampler.CaveCellM, 1.0);
+    const int32 Reach = FMath::Clamp(FMath::CeilToInt32(RadiusM / ((double)L * CellM)) + 1, 1, 64);
+    const int32 CI0 = Sampler.VoxelCaveFloorDiv(S0.IU, L);
+    const int32 CJ0 = Sampler.VoxelCaveFloorDiv(S0.IV, L);
+    const double M = (double)Sampler.CaveCellsPerBake;
+    const double N = (double)LandBake->N;
+    const uint32 Face = S0.Face;
+    const int32 NormalAxis = (int32)VoxelCubeNormalAxis(Face);
+    const int32 UAxis = (int32)VoxelCubeUAxis(Face);
+    const int32 VAxis = (int32)VoxelCubeVAxis(Face);
+    // A cave position (cells and fraction on the face's lattice) as a direction: texel J's centre
+    // is at cave cell J * M + M / 2 (VoxelCaveSampleDF), at the bake's equiangular J.
+    auto DirOf = [&](const FVoxelLandSamplerCPU::FVoxelCavePos& C) -> FVector
+        {
+            const double J = ((double)C.IU + (double)C.FU) / M - 0.5;
+            const double K = ((double)C.IV + (double)C.FV) / M - 0.5;
+            FVector D;
+            D[NormalAxis] = (Face & 1u) ? -1.0 : 1.0;
+            D[UAxis] = FMath::Tan(((J + 0.5) * 2.0 / N - 1.0) * UE_DOUBLE_PI * 0.25);
+            D[VAxis] = FMath::Tan(((K + 0.5) * 2.0 / N - 1.0) * UE_DOUBLE_PI * 0.25);
+            return D.GetSafeNormal();
+        };
+    // Whether the land opens into a cave at direction Dir: the point 1 m under the land is cave
+    // air at the finest footprint. OutAt: the land there.
+    auto OpensAt = [&](const FVector& Dir, FVector& OutAt) -> bool
+        {
+            float LandM = 0.0f;
+            CaveDistanceAt(Dir * LandSampleRadius, MinFootprint, LandM);
+            OutAt = Dir * (LandSampleRadius + (double)LandM * 100.0);
+            float Unused = 0.0f;
+            return CaveDistanceAt(Dir * (LandSampleRadius + ((double)LandM - 1.0) * 100.0), MinFootprint, Unused) < 0.0f;
+        };
+    for (int32 dj = -Reach; dj <= Reach; dj++)
+    {
+        for (int32 di = -Reach; di <= Reach; di++)
+        {
+            const FVoxelLandSamplerCPU::FVoxelCaveEntranceSite Site = Sampler.VoxelCaveEntranceSiteAt(Face, CI0 + di, CJ0 + dj);
+            if (Site.Valid == 0u) continue;
+            const FVector D = DirOf(Site.C);
+            const double DistM = FMath::Acos(FMath::Clamp(FVector::DotProduct(D, Dir0), -1.0, 1.0)) * LandSampleRadius * 0.01;
+            if (DistM > RadiusM) continue;
+            FVoxelCaveEntrance E;
+            E.DistanceM = DistM;
+            E.RockM = Site.Rock;
+            E.bRamp = Site.Ramp != 0u;
+            E.bOpen = OpensAt(D, E.Site);
+            E.Mouth = E.Site;
+            // The tangent frame at the site.
+            const FVector T0 = FVector::CrossProduct(D, FMath::Abs(D.Z) < 0.9 ? FVector::UpVector : FVector::ForwardVector).GetSafeNormal();
+            const FVector T1 = FVector::CrossProduct(D, T0);
+            if (!E.bOpen && !E.bRamp)
+            {
+                // A sinkhole's lobed wall: around its axis at a third and two thirds of its top.
+                for (int32 r = 1; r <= 2 && !E.bOpen; r++)
+                {
+                    for (int32 a = 0; a < 8 && !E.bOpen; a++)
+                    {
+                        const double Ang = a * UE_DOUBLE_PI * 0.25;
+                        const double Off = (double)Site.RTop * r / 3.0 * 100.0;
+                        const FVector Dir = (D * LandSampleRadius + (T0 * FMath::Cos(Ang) + T1 * FMath::Sin(Ang)) * Off).GetSafeNormal();
+                        E.bOpen = OpensAt(Dir, E.Mouth);
+                    }
+                }
+            }
+            else if (!E.bOpen)
+            {
+                // A ramp rises along its heading (per cave cell, through the face's frame there)
+                // to the land: 4 m steps out to 400 m.
+                const FVector PS = D * LandSampleRadius;
+                const FVoxelLandSamplerCPU::FVoxelCaveSample SS = Sampler.VoxelCaveSampleDF(ToDoubleFloat(PS.X), ToDoubleFloat(PS.Y), ToDoubleFloat(PS.Z),
+                    ToDoubleFloat(LandSampleRadius), ToDoubleFloat(LandSampleRadius), 0.0f, 0.0f, 1.0f);
+                FVector Heading((double)(SS.EU.x * Site.DirU + SS.EV.x * Site.DirV), (double)(SS.EU.y * Site.DirU + SS.EV.y * Site.DirV),
+                    (double)(SS.EU.z * Site.DirU + SS.EV.z * Site.DirV));
+                Heading = (Heading - D * FVector::DotProduct(Heading, D)).GetSafeNormal();
+                for (int32 Step = 1; Step <= 100 && !E.bOpen; Step++)
+                {
+                    const FVector Dir = (PS + Heading * (Step * 400.0)).GetSafeNormal();
+                    E.bOpen = OpensAt(Dir, E.Mouth);
+                }
+            }
+            if (!E.bOpen) E.Mouth = E.Site;
+            Out.Add(E);
+        }
+    }
+    Out.Sort([](const FVoxelCaveEntrance& A, const FVoxelCaveEntrance& B) { return A.DistanceM < B.DistanceM; });
+}
 
 void FVoxelTerrestrialDensity::BuildLandSampler()
 {
@@ -978,6 +1120,13 @@ void FVoxelTerrestrialDensity::BuildLandSampler()
     Sampler.LandHasWater = LandHasWater;
     Sampler.LandDetailSeed = LandDetailSeed;
     Sampler.LandWater = LandHasWater != 0u ? LandBake->Water.GetData() : nullptr;
+    // WM2.
+    Sampler.LandHasWaterMap = LandHasWaterMap;
+    Sampler.LandWaterMap = LandHasWaterMap != 0u ? LandBake->WaterMap.GetData() : nullptr;
+    Sampler.LandWaterLevel = LandHasWaterMap != 0u ? LandBake->WaterBodyLevel.GetData() : nullptr;
+    Sampler.LandWaterShapeA = float4(LandWaterShapeA.X, LandWaterShapeA.Y, LandWaterShapeA.Z, LandWaterShapeA.W);
+    Sampler.LandWaterShapeB = float4(LandWaterShapeB.X, LandWaterShapeB.Y, LandWaterShapeB.Z, LandWaterShapeB.W);
+    Sampler.LandWaterShelf = float4(LandWaterShelf.X, LandWaterShelf.Y, LandWaterShelf.Z, LandWaterShelf.W);
     if (LandNoise.IsValid())
     {
         Sampler.LandNoise = LandNoise->Words.GetData();
@@ -1157,6 +1306,7 @@ void FVoxelTerrestrialDensity::BuildLandSampler()
     Sampler.LandPad = (uint32)FVoxelLandBake::Pad;
     Sampler.LandHasFlow = LandFlowPacked.Num() > 0 ? 1u : 0u;
     Sampler.LandCellM = LandCellM;
+    Sampler.LandDetailAmplitude = (float)LandDetailAmplitude;
     Sampler.LandGullyStrength = LandGullyStrength;
     Sampler.LandGullyOctaves = LandGullyOctaves;
     Sampler.LandGullyFlowGain = LandGullyFlowGain;
@@ -1197,20 +1347,35 @@ double FVoxelTerrestrialDensity::LandSurfaceAt(const FVector& SurfacePoint, doub
     const float DetailWeight = lerp(0.25f, 1.0f, smoothstep(-50.0f, 50.0f, Land.Bake));
     const double D = (double)Sampler.VoxelLandDetailDF(ToDoubleFloat(SurfacePoint.X), ToDoubleFloat(SurfacePoint.Y), ToDoubleFloat(SurfacePoint.Z),
         (float)Footprint, false).Unit;
+    const float DetailM = (float)(D * (double)((float)LandDetailAmplitude * DetailWeight * Land.DetailScale) * 0.01);
+    // WM2 (VoxelLandCoastShape.ush): the coasts' shaping, last, as VoxelLandHeightDF has it.
+    const float SurfaceM = Land.Bake + Land.Hills + Land.Peaks + Land.Gully + Land.Carve + DetailM;
+    const FVoxelLandSamplerCPU::FVoxelLandCoastShape Coast = Sampler.VoxelLandCoastShapeAt(
+        ToDoubleFloat(SurfacePoint.X), ToDoubleFloat(SurfacePoint.Y), ToDoubleFloat(SurfacePoint.Z),
+        ToDoubleFloat(Q.X), ToDoubleFloat(Q.Y), ToDoubleFloat(Q.Z), ToFloat3(DW[0]), ToFloat3(DW[1]), ToFloat3(DW[2]), SurfaceM, false);
     const double Height = (double)Land.Bake * 100.0 + LandHeightOffset + D * (double)((float)LandDetailAmplitude * DetailWeight * Land.DetailScale)
-        + (double)Land.Hills * 100.0 + (double)Land.Peaks * 100.0 + (double)Land.Gully * 100.0 + (double)Land.Carve * 100.0;
+        + (double)Land.Hills * 100.0 + (double)Land.Peaks * 100.0 + (double)Land.Gully * 100.0 + (double)Land.Carve * 100.0
+        + (double)Coast.Delta * 100.0;
     const double Clamped = FMath::Clamp(Height, 0.0, NoiseAmplitude);
     if (OutBake) *OutBake = Land.Bake;
     if (OutWater)
     {
         // R2 (Design/RiversLakes.md 3.6): a kept lake over the ground, else a river's water line
-        // in its channel, else the sea below sea level.
+        // in its channel, else the sea below sea level. WM2, with the coasts shaped: the water
+        // map's body over the shaped ground (the sea only where the map has it: an inland basin
+        // below sea level is dry, as the ocean draws it), else a river's.
         FVoxelWaterSample& W = *OutWater;
         W = FVoxelWaterSample();
         const float Ground = (float)((Clamped - LandHeightOffset) * 0.01);
         W.GroundHeight = Ground;
         W.SurfaceHeight = Ground;
-        if (Land.Lake.Weight >= 0.5f && Land.Lake.Level > Ground)
+        const bool bMapped = LandHasWaterMap != 0u;
+        if (bMapped && Coast.Body != 0u && !Coast.bRiver && Coast.Level > Ground)
+        {
+            W.Kind = Coast.Body == VOXEL_LAND_WATER_BODY_SEA ? EVoxelWaterKind::Sea : EVoxelWaterKind::Lake;
+            W.SurfaceHeight = Coast.Level;
+        }
+        else if (!bMapped && Land.Lake.Weight >= 0.5f && Land.Lake.Level > Ground)
         {
             W.Kind = EVoxelWaterKind::Lake;
             W.SurfaceHeight = Land.Lake.Level;
@@ -1228,7 +1393,7 @@ double FVoxelTerrestrialDensity::LandSurfaceAt(const FVector& SurfacePoint, doub
             const double Speed = FMath::Clamp(FMath::Pow(Radius, 2.0 / 3.0) * FMath::Sqrt(Slope) / Roughness, 0.05, 5.0);
             W.FlowVelocity = FVector(Land.River.FlowDirection.x, Land.River.FlowDirection.y, Land.River.FlowDirection.z) * (Speed * 100.0);
         }
-        else if (Ground < 0.0f)
+        else if (!bMapped && Ground < 0.0f)
         {
             W.Kind = EVoxelWaterKind::Sea;
             W.SurfaceHeight = 0.0f;
@@ -1245,6 +1410,57 @@ FVoxelWaterSample FVoxelTerrestrialDensity::WaterAt(const FVector& Direction) co
     if (Len < 1.0e-6) return Out;
     LandSurfaceAt(Direction * (LandSampleRadius / Len), MinFootprint, &Out);
     return Out;
+}
+
+FVoxelLandWaterMapSample FVoxelTerrestrialDensity::WaterMapAt(const FVector& Direction) const
+{
+    const double Len = Direction.Size();
+    if (Len < 1.0e-6 || !LandBake.IsValid()) return FVoxelLandWaterMapSample();
+    // The sampling warp's point, as LandSurfaceAt finds it (the map is the bake's, read where the
+    // bake is).
+    const FVector SurfacePoint = Direction * (LandSampleRadius / Len);
+    FVector Q = SurfacePoint;
+    if (LandWarpAmplitude > 0.0)
+    {
+        for (int32 Axis = 0; Axis < 3; Axis++)
+            Q[Axis] += VoxelDensityLayers::EvaluateLayer(LandWarp[Axis], SurfacePoint, 0.0, VoxelTerrestrialDensityDetail::LandWarpRidgeGain,
+                VoxelTerrestrialDensityDetail::LandWarpSlopeDamping) * LandWarpAmplitude;
+    }
+    return LandBake->SampleWaterMap(Q);
+}
+
+float FVoxelTerrestrialDensity::BakeLakeLevelAt(const FVector& Direction, int32& OutCell, bool& bOutCarved) const
+{
+    OutCell = -1;
+    bOutCarved = LandHasWater != 0u;
+    const double Len = Direction.Size();
+    if (Len < 1.0e-6 || !LandBake.IsValid() || LandBake->Water.Num() != LandBake->NumCells() || LandBake->N <= 0) return -3.0e38f;
+    // The sampling warp's point (WaterMapAt's), then the cell it lies in (VoxelLandDebugCellOf's rule).
+    const FVector SurfacePoint = Direction * (LandSampleRadius / Len);
+    FVector Q = SurfacePoint;
+    if (LandWarpAmplitude > 0.0)
+    {
+        for (int32 Axis = 0; Axis < 3; Axis++)
+            Q[Axis] += VoxelDensityLayers::EvaluateLayer(LandWarp[Axis], SurfacePoint, 0.0, VoxelTerrestrialDensityDetail::LandWarpRidgeGain,
+                VoxelTerrestrialDensityDetail::LandWarpSlopeDamping) * LandWarpAmplitude;
+    }
+    const FVector D = Q.GetSafeNormal();
+    const double A[3] = { FMath::Abs(D.X), FMath::Abs(D.Y), FMath::Abs(D.Z) };
+    const int32 Axis = (A[0] >= A[1] && A[0] >= A[2]) ? 0 : (A[1] >= A[2] ? 1 : 2);
+    const double PN = D[Axis];
+    const int32 Face = Axis * 2 + (PN < 0.0 ? 1 : 0);
+    // (VoxelCubeSphere's faces: U and V axes per face, as VoxelCubeUAxis / VoxelCubeVAxis.)
+    static const int32 UAxis[6] = { 1, 2, 2, 0, 0, 1 };
+    static const int32 VAxis[6] = { 2, 1, 0, 2, 1, 0 };
+    const double Den = FMath::Max(FMath::Abs(PN), 1.0e-20);
+    const double S = FMath::Atan(D[UAxis[Face]] / Den) * (4.0 / UE_DOUBLE_PI);
+    const double T = FMath::Atan(D[VAxis[Face]] / Den) * (4.0 / UE_DOUBLE_PI);
+    const int32 N = LandBake->N;
+    const int32 I = FMath::Clamp((int32)FMath::FloorToDouble((S + 1.0) * 0.5 * N), 0, N - 1);
+    const int32 J = FMath::Clamp((int32)FMath::FloorToDouble((T + 1.0) * 0.5 * N), 0, N - 1);
+    const int32 Side = LandBake->Side();
+    OutCell = (Face * Side + J + FVoxelLandBake::Pad) * Side + I + FVoxelLandBake::Pad;
+    return LandBake->Water[OutCell];
 }
 
 FName FVoxelTerrestrialDensity::SourceTypeName()
@@ -1359,6 +1575,10 @@ void FVoxelTerrestrialDensity::BuildGPUData(FVoxelDensityGPUData& Out) const
     Out.LandRiverMeander = LandRiverMeander;
     Out.LandRiverFalls = LandRiverFalls;
     Out.LandHasWater = LandHasWater;
+    Out.LandHasWaterMap = LandHasWaterMap;
+    Out.LandWaterShapeA = LandWaterShapeA;
+    Out.LandWaterShapeB = LandWaterShapeB;
+    Out.LandWaterShelf = LandWaterShelf;
     Out.LandDetailTexelsPerCell = LandDetailTexelsPerCell;
     Out.LandDetailScales = LandDetailScales;
     Out.LandDetailMeanA = LandDetailMeanA;
@@ -1428,7 +1648,7 @@ void FVoxelTerrestrialDensity::BuildGPUData(FVoxelDensityGPUData& Out) const
     Out.LandGlacialCooling = LandGlacialCooling;
     Out.LandGlacialDetailScaleHard = LandGlacialDetailScaleHard;
     Out.LandGlacialDetailScaleSoft = LandGlacialDetailScaleSoft;
-    // K1: the caves.
+    // The caves.
     Out.Caves = CaveConstants;
     Out.LandCaves = LandCaves;
 

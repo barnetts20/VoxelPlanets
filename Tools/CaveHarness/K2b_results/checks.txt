@@ -1,0 +1,18 @@
+  |grad cave distance|, detail off                  9151 points: median 0.718, 99% 1.117, 99.9% 1.262, max 1.448
+  |grad carved density|                             9037 points: median 0.753, 99% 1.305, 99.9% 1.508, max 1.653
+  karst above province 0.404 (25% of the land), coverage with relief 40..160 m
+  connectors 0.45 at 767 m; mouths open over 15% at 1023 m (50% in valley walls cut 20..160 m under the map height); cover 15 m (slope 0.40)
+  5 m above the land     3600 points: land chain 7.21 us, cave term 0.094 us (1.3%); levels 0.00, near 0.00, sites 0.00, detail 0.00 a sample [1.08e-17]
+                         without caverns and entrances: 0.095 us
+  1.5 km below the land  3600 points: land chain 7.18 us, cave term 0.087 us (1.2%); levels 0.00, near 0.00, sites 0.00, detail 0.00 a sample [1.08e-17]
+                         without caverns and entrances: 0.085 us
+  in the band (levels)   3600 points: land chain 8.94 us, cave term 3.712 us (41.5%); levels 2.43, near 0.83, sites 2.50, detail 0.02 a sample [5.82001e-18]
+                         without caverns and entrances: 1.961 us
+  near walls              407 points: land chain 7.88 us, cave term 7.137 us (90.6%); levels 2.56, near 2.27, sites 2.56, detail 1.00 a sample [1.00608e-24]
+                         without caverns and entrances: 3.476 us
+  caverns: S r 9 m per 511 m cell (0.80), M r 28 m per 2045 m (0.70), L r 80 m per 8181 m (0.50); height x0.35..0.60, warp 0.22
+  entrances: one per 1023 m cell (share 0.90), ramps under 70 m of rock (slope 0.60), sinkholes to r 22 m
+  caverns small   3502:   663.6 per 1,000 km^2, mean r 9 m, max 12 m
+  caverns medium   211:    40.0 per 1,000 km^2, mean r 26 m, max 36 m
+  caverns large     25:     4.7 per 1,000 km^2, mean r 74 m, max 95 m
+  entrances: 22 ramps (mean rock 36 m), 1237 sinkholes (mean rock 66 m): 238.6 per 1,000 km^2

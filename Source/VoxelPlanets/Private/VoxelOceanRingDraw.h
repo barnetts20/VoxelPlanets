@@ -23,6 +23,8 @@ struct FVoxelOceanRingDrawFrame
     FRDGBufferSRVRef Colors = nullptr;
     FRDGBufferSRVRef Indices = nullptr;
     uint32 TexWords = 0;
+    /** Stage WM3: the first triangle of the lake layer (the rings' second, after the sea's; ~0: none). */
+    uint32 LakeFirstTriangle = ~0u;
     uint32 Triangles = 0;
     /** The vertices' origin (planet frame, cm), and the planet's frame in the world. */
     FVector Origin = FVector::ZeroVector;
@@ -60,6 +62,9 @@ struct FVoxelOceanRingDrawFrame
     FRHITexture* ClipStatic = nullptr;
 };
 
+// (BEGIN_SHADER_PARAMETER_STRUCT declares a class: VoxelOceanDensityParameters.h.)
+class FVoxelOceanDensityParameters;
+
 /** The rings' side of the own pass (FVoxelOceanPages; render thread). */
 class IVoxelOceanRingDraw
 {
@@ -68,6 +73,11 @@ public:
 
     /** This frame's rings in GraphBuilder: their vertices are written by the frame's first call
      *  (in whichever graph makes it), the later calls read them. False: nothing to draw (no frame
-     *  yet, or a shader missing). */
+     *  yet, no density inputs yet, or a shader missing). */
     virtual bool PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder, FVoxelOceanRingDrawFrame& Out) = 0;
+
+    /** Stage WM3: the density's inputs (VoxelOceanDensityParameters.h) for the surface pass's
+     *  lakes: the land's own lake rule per pixel. Only after PrepareDraw_RenderThread returned
+     *  true in the same graph. */
+    virtual void FillLand_RenderThread(FRDGBuilder& GraphBuilder, FVoxelOceanDensityParameters& Out) = 0;
 };

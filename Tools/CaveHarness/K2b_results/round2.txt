@@ -1,0 +1,99 @@
+== slope
+  |grad cave distance|, detail off                  9217 points: median 0.719, 99% 1.134, 99.9% 1.290, max 1.570
+  |grad carved density|                             9053 points: median 0.763, 99% 1.325, 99.9% 1.526, max 1.671
+    kind 1                                           788 points: median 0.781, 99% 1.286, 99.9% 1.466, max 1.466
+    kind 2                                            56 points: median 0.850, 99% 1.248, 99.9% 1.248, max 1.248
+    kind 3                                           967 points: median 0.784, 99% 1.276, 99.9% 1.545, max 1.545
+    kind 4                                            72 points: median 0.862, 99% 1.597, 99.9% 1.597, max 1.597
+    kind 5                                          4582 points: median 0.717, 99% 1.265, 99.9% 1.461, max 1.500
+    kind 8                                          2527 points: median 0.818, 99% 1.409, 99.9% 1.549, max 1.671
+    kind 10                                           60 points: median 0.974, 99% 1.549, 99.9% 1.549, max 1.549
+== mouths
+  valley 0: 23.4 km^2 covered of 25.0, 19 openings (1220 texels)
+  valley 1: 25.0 km^2 covered of 25.0, 40 openings (1137 texels)
+  valley 2: 25.0 km^2 covered of 25.0, 26 openings (781 texels)
+openings: 85 over 73.4 km^2 covered: 1158 per 1,000 km^2; by kind: 1:15 3:28 4:9 5:3 8:30
+== mouths foot 8
+  valley 0: 23.4 km^2 covered of 25.0, 10 openings (1267 texels)
+  valley 1: 25.0 km^2 covered of 25.0, 12 openings (1082 texels)
+  valley 2: 25.0 km^2 covered of 25.0, 7 openings (712 texels)
+openings: 29 over 73.4 km^2 covered: 395 per 1,000 km^2; by kind: 5:1 8:28
+== mouths foot 16
+  valley 0: 23.4 km^2 covered of 25.0, 11 openings (812 texels)
+  valley 1: 25.0 km^2 covered of 25.0, 11 openings (446 texels)
+  valley 2: 25.0 km^2 covered of 25.0, 6 openings (439 texels)
+openings: 28 over 73.4 km^2 covered: 381 per 1,000 km^2; by kind: 8:28
+== sites
+  entrances: one per 1023 m cell (share 0.90), ramps under 70 m of rock (slope 0.60), sinkholes to r 22 m
+  caverns small   3525:   667.9 per 1,000 km^2, mean r 12 m, max 16 m
+  caverns medium   214:    40.5 per 1,000 km^2, mean r 26 m, max 36 m
+  caverns large     25:     4.7 per 1,000 km^2, mean r 74 m, max 95 m
+  entrances: 22 ramps (mean rock 36 m), 1244 sinkholes (mean rock 66 m): 239.9 per 1,000 km^2
+== cost
+  5 m above the land     3600 points: land chain 7.55 us, cave term 0.119 us (1.6%); levels 0.00, near 0.00, sites 0.00, detail 0.00 a sample [1.08e-17]
+                         without caverns and entrances: 0.087 us
+  1.5 km below the land  3600 points: land chain 7.56 us, cave term 0.085 us (1.1%); levels 0.00, near 0.00, sites 0.00, detail 0.00 a sample [1.08e-17]
+                         without caverns and entrances: 0.093 us
+  in the band (levels)   3600 points: land chain 8.56 us, cave term 3.896 us (45.5%); levels 2.61, near 1.12, sites 2.51, detail 0.04 a sample [4.95001e-18]
+                         without caverns and entrances: 2.179 us
+  near walls              710 points: land chain 7.65 us, cave term 6.743 us (88.2%); levels 2.87, near 2.59, sites 2.58, detail 1.00 a sample [1.72567e-24]
+                         without caverns and entrances: 3.869 us
+== bricks
+  sections: tube aspect 0.80 (floor 0.55), crawl x2.2 wide x0.32 tall (share 0.60), canyon 2.5 deep 0.38 wide (share 0.55 at relief 500..1200 m)
+  connectors 0.45 at 767 m; mouths open over 15% at 1023 m (50% in valley walls cut 20..160 m under the map height); cover 15 m (slope 0.40)
+  sea caves: one per 511 m cell (share 0.55) at |h| < 60 m, relief > 150 m: r 5.0 m x1.6 tall, 220 m each way, floor -2.0 m
+  camera 2 m above the valley:
+   all      4494 / 4758   (+5.9%)     1389 / 1663   (+19.7%)
+  camera in a tier-2 cavern 24 m down:
+   all      4212 / 4789   (+13.7%)     1372 / 1691   (+23.3%)
+== reach
+  connectors 0.45 at 767 m; mouths open over 15% at 1023 m (50% in valley walls cut 20..160 m under the map height); cover 15 m (slope 0.40)
+  valley 0: 3.0 km window, 1.0 m voxels: 17566 seeds, 7775341 voxels flooded (7775341 m^3); cave in the inner half ~2602575 m^3 (34701 samples), reachable 93.6%
+  valley 1: 3.0 km window, 1.0 m voxels: 8866 seeds, 4527348 voxels flooded (4527348 m^3); cave in the inner half ~1856400 m^3 (24752 samples), reachable 95.2%
+  valley 2: 3.0 km window, 1.0 m voxels: 10450 seeds, 5615947 voxels flooded (5615947 m^3); cave in the inner half ~1674600 m^3 (22328 samples), reachable 90.9%
+== views
+  entrances: one per 1023 m cell (share 0.90), ramps under 70 m of rock (slope 0.60), sinkholes to r 22 m
+  wrote n512_cave2_sec_wide.ppm (1200 x 400)
+  wrote n512_cave2_sec_near.ppm (1200 x 320)
+  wrote n512_cave2_plan_level0.ppm (700 x 700)
+  wrote n512_cave2_plan_level1.ppm (700 x 700)
+  wrote n512_cave2_plan_level2.ppm (700 x 700)
+  wrote n512_cave2_plan_all.ppm (700 x 700)
+  wrote n512_cave2_march_tube.ppm (640 x 400)
+  wrote n512_cave2_march_crawl.ppm (640 x 400)
+  wrote n512_cave2_march_canyon.ppm (640 x 400)
+  tier 0: 1962 sites, 1280 under the real land
+  cavern tier 0: r 16 x 15, 10 tall, floor 366 m (bake 502, land 415 m); the camera's density 1.5 (kind 5)
+  wrote n512_cave2_march_cavern0.ppm (640 x 400)
+  tier 1: 126 sites, 78 under the real land
+  cavern tier 1: r 36 x 27, 29 tall, floor 1467 m (bake 1572, land 1862 m); the camera's density 3.6 (kind 6)
+  wrote n512_cave2_march_cavern1.ppm (640 x 400)
+  tier 2: 10 sites, 4 under the real land
+  cavern tier 2: r 86 x 57, 62 tall, floor 922 m (bake 1067, land 1187 m); the camera's density 11.2 (kind 7)
+  wrote n512_cave2_march_cavern2.ppm (640 x 400)
+  sinkhole: 116 m of rock over its passage by the bake (bake 392, land at the site 494 m, the mouth at 494 m)
+  wrote n512_cave2_march_sinkhole.ppm (640 x 400)
+  wrote n512_cave2_sec_sinkhole.ppm (800 x 320)
+  ramp: 37 m of rock over its passage by the bake (bake 48, land at the site 55 m, the mouth at 53 m)
+  wrote n512_cave2_march_ramp.ppm (640 x 400)
+  wrote n512_cave2_sec_ramp.ppm (800 x 320)
+  wrote n512_cave2_march_sea.ppm (640 x 400)
+  wrote n512_cave2_sec_sea.ppm (900 x 240)
+
+== openings by footprint, before and after the sinkhole LOD change (round 2)
+foot 1.02 old:   valley 0: 23.4 km^2 covered of 25.0, 11 openings (1153 texels)
+openings: 59 over 73.4 km^2 covered: 804 per 1,000 km^2; by kind: 1:3 3:17 4:6 5:3 8:30
+foot 1.02 new:   valley 0: 23.4 km^2 covered of 25.0, 11 openings (1153 texels)
+openings: 59 over 73.4 km^2 covered: 804 per 1,000 km^2; by kind: 1:3 3:17 4:6 5:3 8:30
+foot 4 old:   valley 0: 23.4 km^2 covered of 25.0, 10 openings (1098 texels)
+openings: 31 over 73.4 km^2 covered: 422 per 1,000 km^2; by kind: 3:1 5:1 8:29
+foot 4 new:   valley 0: 23.4 km^2 covered of 25.0, 10 openings (1158 texels)
+openings: 32 over 73.4 km^2 covered: 436 per 1,000 km^2; by kind: 3:1 5:1 8:30
+foot 8 old:   valley 0: 23.4 km^2 covered of 25.0, 0 openings (0 texels)
+openings: 0 over 73.4 km^2 covered: 0 per 1,000 km^2; by kind:
+foot 8 new:   valley 0: 23.4 km^2 covered of 25.0, 10 openings (1213 texels)
+openings: 28 over 73.4 km^2 covered: 381 per 1,000 km^2; by kind: 8:28
+foot 16 old:   valley 0: 23.4 km^2 covered of 25.0, 0 openings (0 texels)
+openings: 0 over 73.4 km^2 covered: 0 per 1,000 km^2; by kind:
+foot 16 new:   valley 0: 23.4 km^2 covered of 25.0, 11 openings (761 texels)
+openings: 28 over 73.4 km^2 covered: 381 per 1,000 km^2; by kind: 8:28

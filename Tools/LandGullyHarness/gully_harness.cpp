@@ -84,6 +84,12 @@ namespace VoxelShader
     float LandRiverRadiusM = 1.0f, LandRiverWidthScale = 1.0f, LandRiverValleyScale = 1.0f;
     const float* LandWater = nullptr;   // R2: the carve (VoxelLandCarve.ush)
     uint LandHasWater = 0;
+    // WM2: the coarse water map and the coasts' shaping (VoxelLandWaterMap.ush, VoxelLandCoastShape.ush;
+    // off unless a harness sets them: the water harness's MAP=2).
+    const uint32_t* LandWaterMap = nullptr;
+    const float* LandWaterLevel = nullptr;
+    uint LandHasWaterMap = 0;
+    float4 LandWaterShapeA = float4(0.0f, 0.0f, 0.0f, 0.0f), LandWaterShapeB = float4(0.0f, 0.0f, 0.0f, 0.0f), LandWaterShelf = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float LandRiverCarve = 0.0f, LandRiverDepthScale = 1.0f, LandRiverFloodplainScale = 1.0f, LandRiverMinLog2Area = 0.0f, LandLakeShoreBand = 0.0f, LandRiverMeander = 0.0f, LandRiverFalls = 0.0f;
     float LandDetailTexelsPerCell = 0.0f, LandDetailMeanA = 0.0f, LandDetailScaleA = 0.0f, LandDetailScaleGain = 0.0f, LandDetailFade = 0.0f;   // N1: the detail layer
     uint LandDetailScales = 0, LandDetailSeed = 0;
@@ -157,6 +163,11 @@ namespace VoxelShader
         float LandRiverRadiusM = 1.0f, LandRiverWidthScale = 1.0f, LandRiverValleyScale = 1.0f;
         const float* LandWater = nullptr;   // R2: the carve (VoxelLandCarve.ush)
         uint LandHasWater = 0;
+        const uint32_t* LandWaterMap = nullptr;   // WM2
+        const float* LandWaterLevel = nullptr;
+        uint LandHasWaterMap = 0;
+        float LandDetailAmplitude = 0.0f;         // cm: the coast surface's detail (VoxelLandCoastShape.ush)
+        float4 LandWaterShapeA = float4(0.0f, 0.0f, 0.0f, 0.0f), LandWaterShapeB = float4(0.0f, 0.0f, 0.0f, 0.0f), LandWaterShelf = float4(0.0f, 0.0f, 0.0f, 0.0f);
         float LandRiverCarve = 0.0f, LandRiverDepthScale = 1.0f, LandRiverFloodplainScale = 1.0f, LandRiverMinLog2Area = 0.0f, LandLakeShoreBand = 0.0f, LandRiverMeander = 0.0f, LandRiverFalls = 0.0f;
         float LandDetailTexelsPerCell = 0.0f, LandDetailMeanA = 0.0f, LandDetailScaleA = 0.0f, LandDetailScaleGain = 0.0f, LandDetailFade = 0.0f;   // N1: the detail layer
         uint LandDetailScales = 0, LandDetailSeed = 0;
@@ -198,6 +209,10 @@ namespace VoxelShader
 #undef VOXEL_LAND_POLAR_USH
 #include "VoxelLandSample.ush"
 #include "VoxelLandGully.ush"
+// WM2: the map (no guard of its own) and the shaping, the density's way (VoxelTerrestrialDensity.cpp).
+#undef VOXEL_LAND_COAST_SHAPE_USH
+#include "VoxelLandWaterMap.ush"
+#include "VoxelLandCoastShape.ush"
     };
 }
 using namespace VoxelShader;

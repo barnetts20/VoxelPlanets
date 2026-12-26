@@ -145,6 +145,11 @@ struct FVoxelDensityGPUData
     float LandRiverMeander = 0.0f;
     float LandRiverFalls = 0.0f;
     uint32 LandHasWater = 0;               // 1: the bake's lake levels are bound (LandWater)
+    // WM2: the coasts' shaping by the bake's water map (VoxelLandCoastShape.ush; FVoxelTerrestrialDensity's).
+    uint32 LandHasWaterMap = 0;            // 1: shaped (the map is bound: LandWaterMap, LandWaterLevel)
+    FVector4f LandWaterShapeA = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+    FVector4f LandWaterShapeB = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+    FVector4f LandWaterShelf = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
     // N1: the detail layer from the pack's detail set (VoxelLandDetail.ush; FVoxelTerrestrialDensity's).
     float LandDetailTexelsPerCell = 0.0f;
     uint32 LandDetailScales = 0;
@@ -218,17 +223,17 @@ struct FVoxelDensityGPUData
     float LandPolarDuneM = 0.0f;
     float LandPolarDuneMean = 0.0f;
     float LandPolarDuneFade = 0.0f;
-    // K1: the caves (VoxelLandCaves.ush; FVoxelTerrestrialDensity's): the constants (CaveOn 0: none)
+    // The caves (VoxelLandCaves.ush; FVoxelTerrestrialDensity's): the constants (CaveOn 0: none)
     // and the cave bake they read (null: none).
     FVoxelCaveConstants Caves;
     TSharedPtr<const FVoxelLandCaveBake, ESPMode::ThreadSafe> LandCaves;
 };
 
 /** The planet density as the voxel engine's GPU mesher takes it (Design/PlanetPluginSplit.md,
- *  S1a): Data, and the planet's mesher passes (VoxelTerrestrialMesher.usf): the caves' gather
- *  pass (K1: each brick's cave lists, before its samples), the sample pass on the density
- *  (VoxelDensitySample.ush: the noise surface or the land chain, with the caves) and the land
- *  debug views' colour pass (VoxelLandDebug.ush). FVoxelPlanetDensity::MakeGPUSource makes one. */
+ *  S1a): Data, and the planet's mesher passes (VoxelTerrestrialMesher.usf): the sample pass on
+ *  the density (VoxelDensitySample.ush: the noise surface or the land chain, with the caves
+ *  evaluated per sample) and the land debug views' colour pass (VoxelLandDebug.ush).
+ *  FVoxelPlanetDensity::MakeGPUSource makes one. */
 class VOXELPLANETS_API FVoxelDensityGPUSource : public IVoxelDensitySourceGPU
 {
 public:
@@ -250,7 +255,7 @@ private:
 /** What SampleBlocksAsync returns per point. */
 enum class EVoxelDensityGPUOutput : uint8
 {
-    Density,   // the density without edits (FVoxelPlanetDensity::Sample; the caves one gather a point)
+    Density,   // the density without edits (FVoxelPlanetDensity::Sample, with the caves)
     Radial,    // |p| - R only: the double-float position path alone
     Edits      // the density with the edits (FSparseEditStore::Apply on FVoxelPlanetDensity::Sample)
 };

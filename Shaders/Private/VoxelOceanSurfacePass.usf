@@ -15,12 +15,28 @@
 // The light is the stand-in's (SurfaceSun*, SurfaceSky*: the world's directional light and a
 // gradient sky) until the atmosphere's is connected (stage W3b).
 //
-// Parameter names must match FVoxelOceanSurfaceParameters and FVoxelOceanBehindParameters
-// (VoxelOceanSurfacePass.cpp) exactly.
+// Stage W9a (Design/InlandWater.md section 3): WHERE THE WATER SHOWS is decided by one truth, the
+// static layer's terrain depth (the land surface cache's), not by the terrain mesh's depth against
+// the water's alone. CoverPS, before the surface, pushes the depth of a terrain pixel back where the
+// mesh stands within its detail level's tolerance of the sea level while the truth says the ground
+// there is under the sea (a coarse brick poking up), and marks it; SurfacePS draws the water's edge
+// from the truth's depth there and gives back what is behind where the truth says land (marked too);
+// RestorePS then puts the depth before the ocean back wherever a mark is left (no water drew).
+//
+// Stage P1l (STAGE_P1l_NOTES.md): FROM AFAR, THE LAND BAKE DECIDES. Where a pixel spans half a bake
+// cell or more (from orbit, most of the disc) the truth is the bake's ground along the pixel's
+// direction and the tolerance a share of the distance, so coasts and lowlands no longer flicker as
+// two coarse tessellations of the sphere trade places (voxel.Ocean.FarCover).
+//
+// Parameter names must match FVoxelOceanSurfaceParameters, FVoxelOceanCoverParameters and
+// FVoxelOceanBehindParameters (VoxelOceanSurfacePass.cpp) exactly.
 //
 // VOXEL_SHADER_ENTRY vs_6_6 SurfaceVS
 // VOXEL_SHADER_ENTRY ps_6_6 SurfacePS
 // VOXEL_SHADER_ENTRY ps_6_6 SurfacePS VOXEL_OCEAN_SURFACE_VELOCITY=1
+// VOXEL_SHADER_ENTRY vs_6_6 CoverVS
+// VOXEL_SHADER_ENTRY ps_6_6 CoverPS
+// VOXEL_SHADER_ENTRY ps_6_6 RestorePS
 
 #include "/Engine/Private/Common.ush"
 // Stage W3z: the shortest band from its own 512^2 cascade near the camera (VoxelOceanWaves.ush).
@@ -34,6 +50,10 @@
 #include "/Plugin/VoxelPlanets/Private/VoxelOceanAtmoSun.ush"
 #include "/Plugin/VoxelPlanets/Private/VoxelOceanAtmoSky.ush"
 #include "/Plugin/VoxelPlanets/Private/VoxelOceanRain.ush"
+// Stage WM3: the density's inputs, for the land's own lake rule per pixel (VoxelOceanLakeAtDirection).
+#include "/Plugin/VoxelPlanets/Private/VoxelDensityCore.ush"
+#include "/Plugin/VoxelPlugin/Private/VoxelDF64.ush"
+#include "/Plugin/VoxelPlanets/Private/VoxelOceanTerrainDepth.ush"
 
 // Stage W5d: the water's edge fades into what is behind it over this thickness along the view (cm),
 // and this share of the distance (the depth's precision falling with it).
@@ -42,6 +62,11 @@
 // Stage W6j: the fade's width (cm) where the sea is opaque (SurfaceFar.x): the waterline only (the
 // share of the distance above grew to kilometres from altitude, and the bed showed through it).
 #define VOXEL_OCEAN_SURFACE_EDGE_FAR 300.0f
+// Stage W9a: where the truth holds, the water's edge fades over this much water (cm, vertical) over
+// the truth's ground: the same width on the ground at every distance.
+#define VOXEL_OCEAN_SURFACE_COVER_BAND 10.0f
+// The least push past the mesh (cm) when CoverPS moves a terrain pixel's depth back.
+#define VOXEL_OCEAN_SURFACE_COVER_PUSH 5.0f
 
 #ifndef VOXEL_OCEAN_SURFACE_VELOCITY
 #define VOXEL_OCEAN_SURFACE_VELOCITY 0
@@ -80,6 +105,9 @@ Buffer<uint> SurfaceTexCoords;
 Buffer<uint> SurfaceColors;
 StructuredBuffer<uint> SurfaceIndices;
 uint SurfaceTexWords;
+// Stage WM3: the first triangle of the rings' lake layer (its triangles after the sea layer's; none
+// past the last).
+uint SurfaceLakeFirst;
 // The rings' origin from the view's camera (world axes, cm; w: the view's camera above the sea
 // sphere, cm); the planet's rotation to world.
 float4 SurfaceOrigin;
@@ -148,6 +176,24 @@ float4 SurfaceClipFineInfo;
 // Stage W5c: the clipmap's static layer (VoxelOceanClipStatic.usf: the shore at its texels, 4 slices
 // a slot), the pixels' shore.
 Texture2DArray<float4> SurfaceClipStatic;
+// Stage W9a: the coverage. The view's camera from the selection camera's (world, cm: a point from
+// the view's camera plus this is the same point from the selection camera, as SamplePoint is); x the
+// tolerance's least (cm), y its share of the distance, z its most (cm), w a pixel's angle (radians);
+// On: bit 0 the truth (the edge and the land from the static layer), bit 1 CoverPS's push (the
+// camera well above the sea); 0 none (the edge from the depth behind alone, as before W9a); bits 2
+// and 3 stage WM3's level discard (voxel.Ocean.LevelDiscard: 0 none, 1 slanted triangles, 2 those
+// and the fragments not at their pixel's level). The
+// marks CoverPS and SurfacePS leave (RestorePS reads them; the scene's own texels).
+float3 SurfaceViewToSample;
+float4 SurfaceCover;
+uint SurfaceCoverOn;
+// Stage P1l: the far coverage (SurfaceCoverOn bit 4; voxel.Ocean.FarCover*): x the tolerance's share of
+// the distance from the camera, y the footprint in bake cells from which the bake decides (all of it
+// from twice that).
+float4 SurfaceCoverFar;
+// Stage W9b2: the coverage's debug view (voxel.Ocean.DebugCover; SurfacePS's end), 0 off.
+uint SurfaceCoverDebug;
+Texture2D<float> SurfaceCoverMark;
 // Stage W3y: x the anisotropic filter's most lookups along a pixel's longer axis (1: none); stage
 // W5f: y and z the foam's distance fade, its start and end (cm from the camera; z 0: none); stage
 // W6a: w the shading's debug view (voxel.Ocean.DebugShade, 0 off).
@@ -283,13 +329,16 @@ void SurfaceVS(uint VertexId : SV_VertexID,
     out float3 OutRel : TEXCOORD0,
     out float3 OutSample : TEXCOORD1,
     out float2 OutDepth : TEXCOORD2,
-    out float3 OutTint : TEXCOORD3)
+    out float3 OutTint : TEXCOORD3,
+    out float OutLevel : TEXCOORD4)
 {
     const uint V = SurfaceIndices[VertexId];
     const float3 P = float3(SurfacePositions[V * 3u], SurfacePositions[V * 3u + 1u], SurfacePositions[V * 3u + 2u]);
     const uint T = V * SurfaceTexWords;
     OutSample = float3(asfloat(SurfaceTexCoords[T]), asfloat(SurfaceTexCoords[T + 1u]), asfloat(SurfaceTexCoords[T + 2u]));
     OutDepth = float2(asfloat(SurfaceTexCoords[T + 3u]), asfloat(SurfaceTexCoords[T + 5u]));
+    // (Stage WM3: the vertex's water level, cm over the sea sphere: the rings' seventh word.)
+    OutLevel = SurfaceTexWords > 6u ? asfloat(SurfaceTexCoords[T + 6u]) : 0.0f;
     const uint Color = SurfaceColors[V];
     OutTint = VoxelOceanSurfaceUnpackColor(Color);
     // A vertex written as NaN (a ring's hole, the land cull) stays NaN: every triangle using it is
@@ -323,20 +372,201 @@ float3 VoxelOceanSurfaceRelOf(float2 UV, float DeviceZ)
     return H.xyz / H.w;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Stage W9a: the coverage's truth
+// ---------------------------------------------------------------------------------------------
+
+// How far (cm, vertical) the terrain's mesh may stand from the truth's ground at Distance (cm from
+// the view's camera) and still be taken for it: its detail level's error, which grows with the
+// distance (a brick's cells are about 1/40 to 1/80 of it, voxel.Ocean.CoverTolerance*).
+// Stage P1l: THE SEA FROM AFAR, decided by the land bake. Past the clipmap's reach (60 degrees from
+// the camera's nadir: from orbit most of the disc) and with W9a off (voxel.Ocean.Cover 0, its texels'
+// squares), the sea showed by the terrain mesh's depth against the water's alone: two independent
+// tessellations of one sphere at sea level. From a few radii out a coarse brick's chord stands
+// kilometres off the true ground and both depths hold metres at best, so coasts and lowlands flickered
+// between land and sea as either surface won. Where a pixel's footprint spans at least
+// SurfaceCoverFar.y bake cells (half a cell by default, all of it from twice that) the truth is the
+// bake's own ground along the pixel's direction (smooth: its B-spline, no texels to show, and
+// planet-wide), and the tolerance a share of the distance (SurfaceCoverFar.x, no metres' cap: a
+// coarse brick's error grows with its distance). CoverPS and SurfacePS then decide sea and land from
+// it as W9a does, so a coast is where the bake puts it from any distance, and no depth decides.
+// How much of the truth is the bake's at a footprint (cm): 0 near, 1 from twice the start.
+float VoxelOceanFarCoverWeight(float Footprint)
+{
+    if ((SurfaceCoverOn & 16u) == 0u || LandMode == 0u) return 0.0f;
+    const float Start = max(SurfaceCoverFar.y * LandCellM * 100.0f, 1.0f);
+    return smoothstep(Start, 2.0f * Start, Footprint);
+}
+
+// Stage P1l: the bake's ground along a point's direction (cm over the ocean's sea sphere; the point
+// as the cover's take it, from the view's camera). The bake has the coarse land alone (no detail
+// layers): right for footprints of its cells and more.
+float VoxelOceanFarGroundAt(float3 ViewRel)
+{
+    const float3 Dir = normalize(VoxelOceanRotateBack(SurfaceRotation, ViewRel + SurfaceViewToSample - SurfaceCenter));
+    const float2 R = VoxelDFAdd(PlanetRadius, LandHeightOffset);
+    const FVoxelLandBakeSample Bake = VoxelLandBakeSampleDF(VOXEL_LAND_ARGS
+        VoxelDFMulFloat(R, Dir.x), VoxelDFMulFloat(R, Dir.y), VoxelDFMulFloat(R, Dir.z), false);
+    return VoxelOceanLevelOverSea(Bake.Height);
+}
+
+float VoxelOceanCoverTolerance(float Distance)
+{
+    const float Near = clamp(SurfaceCover.x + SurfaceCover.y * Distance, SurfaceCover.x, max(SurfaceCover.z, SurfaceCover.x));
+    // (Stage P1l: far off, a share of the distance, uncapped.)
+    return max(Near, VoxelOceanFarCoverWeight(Distance * SurfaceCover.w) * SurfaceCoverFar.x * Distance);
+}
+
+// The truth at a point: the static layer's terrain height (cm over the sea sphere; negative under
+// it), at the level a footprint (cm) picks, blended toward the next level as the clipmap's lookups
+// are; how much it holds (1 inside the levels, falling to 0 over the outermost's fade; 0: none, the
+// clipmap or its static layer off, or SurfaceCoverOn's truth bit clear).
+// Stage W9b: the water's level there (cm over the sea sphere: a kept lake's within a bake cell of it,
+// else 0; its texel's, whatever the truth bit, while the static layer holds the point), and the most
+// water the lake allows (cm; stage WM3: always 1e9, the cap retired: VoxelOceanCoverTruthAt).
+struct FVoxelOceanCoverTruth
+{
+    float Held;
+    float LandHeight;
+    float Level;
+    float LakeCap;
+    float LevelHeld;    // stage WM3: 1 where Level was read (the static layer holds the point)
+    float LakeWeight;   // stage WM3: the lake's weight there (bilinear; 0 none), where LevelHeld
+};
+
+// Stage WM3: a fragment more than this (cm) from its pixel's water level isn't that water's.
+#define VOXEL_OCEAN_SURFACE_LEVEL_MATCH 100.0f
+
+FVoxelOceanCoverTruth VoxelOceanCoverTruthNear(float3 ViewRel, float Footprint)
+{
+    FVoxelOceanCoverTruth T;
+    T.Held = 0.0f;
+    T.LandHeight = 0.0f;
+    T.Level = 0.0f;
+    T.LakeCap = 1.0e9f;
+    T.LevelHeld = 0.0f;
+    T.LakeWeight = 0.0f;
+    if (SurfaceClipOn == 0u || SurfaceClipFineInfo.z < 0.5f) return T;
+    // (Planet frame from the selection camera, as the clipmap's frame takes it: VoxelOceanPixelSurfOf.)
+    const float3 X = VoxelOceanRotateBack(SurfaceRotation, ViewRel + SurfaceViewToSample);
+    const FVoxelOceanClipPick P = VoxelOceanClipPickOfTexture(SurfaceClipInfo, X, max(Footprint, 1.0f));
+    if (P.Level < 0) return T;
+    const FVoxelOceanClipFrame F = VoxelOceanClipFrameOfTexture(SurfaceClipInfo);
+    const int Size = int(F.Size + 0.5f);
+    const int Slot = int(P.UV.z + 0.5f);
+    const float4 Water = VoxelOceanClipStaticWaterAt(SurfaceClipStatic, VoxelOceanClipStaticTexelOf(P.UV.xy * F.Size, Size), Slot);
+    T.Level = Water.x;
+    T.LevelHeld = 1.0f;
+    T.LakeWeight = VoxelOceanClipStaticLakeBilinear(SurfaceClipStatic, P.UV.xy * F.Size, Slot, Size);
+    // (Stage WM3: no lake cap. W9b capped a lake's water where the bilinear of its texels' weights
+    // fell under a half, an edge that moved with the texels' size, so with the camera's distance.
+    // The terrain's shaping (WM2) now stands the land over the lake's level outside the lake, and
+    // the level discard drops the slanted triangles: LakeCap stays 1e9.)
+    if ((SurfaceCoverOn & 1u) == 0u) return T;
+    float Depth = VoxelOceanClipStaticLandBilinear(SurfaceClipStatic, P.UV.xy * F.Size, Slot, Size);
+    T.Held = 1.0f;
+    if (P.Weight < 1.0f)
+    {
+        if (P.NextValid > 0.5f)
+            Depth = lerp(VoxelOceanClipStaticLandBilinear(SurfaceClipStatic, P.UVNext.xy * F.Size, int(P.UVNext.z + 0.5f), Size), Depth, P.Weight);
+        else
+            T.Held = saturate(P.Weight);
+    }
+    T.LandHeight = -Depth;
+    return T;
+}
+
+// The truth at a point (see VoxelOceanCoverTruthNear): the static layer's ground near, stage P1l's
+// bake ground far (VoxelOceanFarCoverWeight), blended between. The bake's truth is the sea's: its
+// water level 0 (a lake far off is left to the rings' own layer).
+FVoxelOceanCoverTruth VoxelOceanCoverTruthAt(float3 ViewRel, float Footprint)
+{
+    FVoxelOceanCoverTruth T = VoxelOceanCoverTruthNear(ViewRel, Footprint);
+    const float Far = VoxelOceanFarCoverWeight(Footprint);
+    if (Far > 0.0f)
+    {
+        const float FarGround = VoxelOceanFarGroundAt(ViewRel);
+        T.LandHeight = (T.Held > 0.0f) ? lerp(T.LandHeight, FarGround, Far) : FarGround;
+        T.Held = max(T.Held, Far);
+    }
+    return T;
+}
+
+// Stage W9b: the water's level alone (CoverTruth's Level), for CoverPS's quick test.
+float VoxelOceanCoverLevelAt(float3 ViewRel, float Footprint)
+{
+    if (SurfaceClipOn == 0u || SurfaceClipFineInfo.z < 0.5f) return 0.0f;
+    const float3 X = VoxelOceanRotateBack(SurfaceRotation, ViewRel + SurfaceViewToSample);
+    const FVoxelOceanClipPick P = VoxelOceanClipPickOfTexture(SurfaceClipInfo, X, max(Footprint, 1.0f));
+    if (P.Level < 0) return 0.0f;
+    const FVoxelOceanClipFrame F = VoxelOceanClipFrameOfTexture(SurfaceClipInfo);
+    const int Size = int(F.Size + 0.5f);
+    return VoxelOceanClipStaticWaterAt(SurfaceClipStatic, VoxelOceanClipStaticTexelOf(P.UV.xy * F.Size, Size), int(P.UV.z + 0.5f)).x;
+}
+
 void SurfacePS(float4 SvPosition : SV_POSITION,
     float3 Rel : TEXCOORD0,
     float3 SamplePoint : TEXCOORD1,
     float2 DepthLand : TEXCOORD2,
     float3 Tint : TEXCOORD3,
-    out float4 OutColor : SV_Target0
+    float VertexLevel : TEXCOORD4,
+    uint PrimitiveId : SV_PrimitiveID,
+    out float4 OutColor : SV_Target0,
+    // (Stage W9a: 1 where the truth says land and what was behind is given back, its depth then
+    // restored by RestorePS; 0 where the water drew.)
+    out float4 OutMark : SV_Target1
 #if VOXEL_OCEAN_SURFACE_VELOCITY
-    , out float4 OutVelocity : SV_Target1
+    , out float4 OutVelocity : SV_Target2
 #endif
     )
 {
     // -- The surface ---------------------------------------------------------------------------
     const float3 Up = normalize(SamplePoint - SurfaceCenter);
     const float Footprint = max(length(ddx(SamplePoint)), length(ddy(SamplePoint)));
+    // -- Stage W9a: the truth under the water (the static layer's ground at the displaced point) ----
+    // and the water's own depth over it (cm, vertical: the wave's height over the sea less the
+    // ground's), the tolerance at this distance.
+    const float CoverTol = VoxelOceanCoverTolerance(length(Rel));
+    // (Stage W9b2: at the pixel's narrower footprint, across the view: the longer one, along a grazing
+    // view, picked the clipmap's coarse levels, whose texels blend a coast's land into its shallows
+    // and gave them back as land a texel wide.)
+    const FVoxelOceanCoverTruth Truth = VoxelOceanCoverTruthAt(Rel, min(length(ddx(SamplePoint)), length(ddy(SamplePoint))));
+    // Stage WM3: WHICH WATER IS HERE, by the debug views' lake colour's own rule at the fragment's
+    // place (VoxelOceanLakeAtDirection: the bake's lake levels per cell at the sampling warp's point,
+    // the lake where its weight is at least a half; its level over the ground is the depth test
+    // against the terrain). A fragment of the rings' lake layer (its triangles from SurfaceLakeFirst)
+    // draws only where that lake is, at the fragment's own level, and not on a triangle between two
+    // lakes' levels; a sea layer's only where no lake is. The rings' meshes only say where water can
+    // be; this says where it is, the same at any distance. (Away from the lakes, where the static
+    // layer marks no lake within a texel, the rule isn't evaluated: the sea's. Discarded at the end:
+    // the derivatives below need the pixel's neighbours.) voxel.Ocean.LevelDiscard 0: none of it.
+    const uint LevelDiscard = (SurfaceCoverOn >> 2u) & 3u;
+    const bool bLakeFragment = PrimitiveId >= SurfaceLakeFirst;
+    bool bSlanted = false;
+    bool bOffLake = false;
+    if (LevelDiscard >= 1u && SurfaceLakeFirst != 0xffffffffu)
+    {
+        if (bLakeFragment && SurfaceTexWords > 6u)
+        {
+            const float L0 = asfloat(SurfaceTexCoords[SurfaceIndices[3u * PrimitiveId] * SurfaceTexWords + 6u]);
+            const float L1 = asfloat(SurfaceTexCoords[SurfaceIndices[3u * PrimitiveId + 1u] * SurfaceTexWords + 6u]);
+            const float L2 = asfloat(SurfaceTexCoords[SurfaceIndices[3u * PrimitiveId + 2u] * SurfaceTexWords + 6u]);
+            bSlanted = max(max(L0, L1), L2) - min(min(L0, L1), L2) > VOXEL_OCEAN_SURFACE_LEVEL_MATCH;
+        }
+        if ((bLakeFragment && !bSlanted) || Truth.LevelHeld < 0.5f || Truth.LakeWeight > 0.0f)
+        {
+            const float3 PlaceDir = normalize(VoxelOceanRotateBack(SurfaceRotation, SamplePoint - SurfaceCenter));
+            const FVoxelLandLake Here = VoxelOceanLakeAtDirection(PlaceDir);
+            const bool bLakeHere = Here.Weight >= 0.5f;
+            if (bLakeFragment)
+                bOffLake = !bLakeHere || abs(VoxelOceanLevelOverSea(Here.Level) - VertexLevel) > VOXEL_OCEAN_SURFACE_LEVEL_MATCH;
+            else
+                bOffLake = bLakeHere;
+        }
+    }
+    const bool bOtherLevel = bSlanted || bOffLake;
+    // (Stage W9b: on a lake, no deeper than its weight allows: dry past the edge GetWaterAt draws.)
+    const float TrueDepth = min(VoxelOceanContactHeightOf(Rel, SurfaceContactUp) + SurfaceOrigin.w - Truth.LandHeight, Truth.LakeCap);
     // (Stage W3u: the narrower axis too, for the cubic filter: across a grazing view; stage W3y: the
     // longer one's vector, for the anisotropic filter.)
     const float FootprintAcross = min(length(ddx(SamplePoint)), length(ddy(SamplePoint)));
@@ -602,7 +832,17 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
         // the sea's level +-20 cm (its height over the sea sphere: the camera's, SurfaceOrigin.w,
         // plus its own from the camera's radius).
         const float BedHeight = VoxelOceanContactHeightOf(BedPoint, SurfaceContactUp) + SurfaceOrigin.w;
-        const float Submerged = 1.0f - smoothstep(-20.0f, 20.0f, BedHeight);
+        // (Stage W9b: about the water's own level: a lake's, else the sea's.)
+        float Submerged = 1.0f - smoothstep(-20.0f, 20.0f, BedHeight - Truth.Level);
+        // Stage W9a: WHERE THE MESH BEHIND IS THE TRUTH'S GROUND within the tolerance (a coarse
+        // brick standing at or over the water where the ground is under it: CoverPS pushed its depth
+        // back for the water), it is under the water, as deep as the truth says where the mesh
+        // itself is dry (the mesh's own depth where it is under the water already).
+        if (Truth.Held > 0.5f && abs(BedHeight - Truth.LandHeight) <= CoverTol)
+        {
+            Path = lerp(max(TrueDepth, 0.0f) / MuView, Path, Submerged);
+            Submerged = 1.0f;
+        }
         // (At least 5 m: the bed under a shallow wave isn't in the screen to show, so the water
         // stands in for it.)
         const float HiddenPath = clamp(DepthLand.x, 500.0f, 1.0e5f) / MuView;
@@ -707,7 +947,9 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
         // The point straight behind (a steep rock just awash) ...
         float Across = 1.0e9f;
         float Below = 1.0e9f;
-        if (Depth0 > 0.0f)
+        // (Stage W9a: not a point in front of the water: a coarse brick CoverPS pushed back, which
+        // stands in the water only at its detail level, not on the ground.)
+        if (Depth0 > 0.0f && dot(PB, PB) >= dot(Rel, Rel))
         {
             const float3 DB = Rel - PB;
             Below = max(dot(DB, Up), 0.0f);
@@ -876,7 +1118,18 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
     // back and forth between their triangles (z-fighting, and the jagged edges of the swash's sheet);
     // the water fades into what lies behind it over its thickness along the view there (the scene as
     // it was before the ocean drew), so where the crossing flickers nothing shows.
+    // Stage W9a: WHERE THE TRUTH HOLDS and what lies behind is its ground within the tolerance, the
+    // edge is the truth's: the water fades out over VOXEL_OCEAN_SURFACE_COVER_BAND of its own depth
+    // over the ground, the same on the ground at every distance and whatever the terrain's detail
+    // level; where that depth is gone (the ground above the water: land, even where a coarse brick
+    // dipped under the sea), what was behind is given back whole and marked, and RestorePS puts its
+    // depth back. Elsewhere (something the truth doesn't hold: a rock, a cliff's foot, an object, or
+    // past the clipmap) the fade by the thickness behind, as before.
     float EdgeFade = 1.0f;
+    bool bLand = false;
+    // (Stage W9b2: for the debug views.)
+    bool bTerrainEdge = false;
+    bool bPushed = false;
     if (Depth0 > 0.0f)
     {
         const float3 Behind0 = VoxelOceanSurfaceRelOf((float2(Pixel) + 0.5f) / ViewSize, Depth0);
@@ -884,17 +1137,143 @@ void SurfacePS(float4 SvPosition : SV_POSITION,
         const float Thick = length(Behind0) - Distance;
         // (Stage W6j: narrowing to the waterline's own width as the sea turns opaque.)
         const float Width = max(VOXEL_OCEAN_SURFACE_EDGE_FADE, VOXEL_OCEAN_SURFACE_EDGE_FADE_PER_CM * Distance);
-        EdgeFade = saturate(Thick / lerp(Width, min(Width, VOXEL_OCEAN_SURFACE_EDGE_FAR), Opaque));
+        const float MeshFade = saturate(Thick / lerp(Width, min(Width, VOXEL_OCEAN_SURFACE_EDGE_FAR), Opaque));
+        EdgeFade = MeshFade;
+        const float BehindHeight = VoxelOceanContactHeightOf(Behind0, SurfaceContactUp) + SurfaceOrigin.w;
+        bPushed = Thick < 0.0f;
+        bTerrainEdge = Truth.Held > 0.0f && abs(BehindHeight - Truth.LandHeight) <= CoverTol;
+        if (bTerrainEdge)
+        {
+            EdgeFade = lerp(MeshFade, saturate(TrueDepth / VOXEL_OCEAN_SURFACE_COVER_BAND), Truth.Held);
+            bLand = Truth.Held > 0.5f && TrueDepth <= 0.0f;
+        }
     }
     // (White, or with voxel.Debug.LevelColor the rings' level.)
     // (Stage A2: what shows from behind through the edge's fade dimmed as the bed, where it is a
     // surface: the march dims no sky.)
-    const float3 BehindHere = SurfaceBehindColor.Load(int3(Pixel, 0)).rgb * (Depth0 > 0.0f ? AtmoSun.Behind : float3(1.0f, 1.0f, 1.0f));
+    const float3 BehindRaw = SurfaceBehindColor.Load(int3(Pixel, 0)).rgb;
+    const float3 BehindHere = BehindRaw * (Depth0 > 0.0f ? AtmoSun.Behind : float3(1.0f, 1.0f, 1.0f));
     OutColor = float4(lerp(BehindHere, Color * Tint * PreExposure, EdgeFade), 1.0f);
+    OutMark = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (bLand)
+    {
+        // (Undimmed: the pixel is the scene's again once its depth is restored, and the atmosphere's
+        // march dims it as it dims the scene: SelfLitCS sees no change there.)
+        OutColor = float4(BehindRaw, 1.0f);
+        OutMark = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    // Stage W9b2: THE COVERAGE'S DEBUG VIEWS (voxel.Ocean.DebugCover; flat colours for the unlit view,
+    // every water fragment shown whatever its decision, nothing given back or restored):
+    //   1 the decision: red given back as land, green the truth's edge, yellow the fade by the
+    //     thickness behind (what is behind isn't the truth's ground within the tolerance), blue no
+    //     truth here; bright where the water shows, dark where it fades out; white where CoverPS
+    //     pushed the terrain behind back;
+    //   2 the water's depth by the truth: blue (light at 0, dark from 20 m), red none (land), grey
+    //     no truth;
+    //   3 the water's level: cyan a lake's (its green the lake's weight there), grey the sea's;
+    //   4 the rings' vertex colour as the rings wrote it (voxel.Ocean.DebugRings 1: what each vertex
+    //     would have been culled for).
+    if (SurfaceCoverDebug != 0u)
+    {
+        float3 D = float3(0.0f, 0.0f, 0.0f);
+        if (SurfaceCoverDebug == 1u)
+        {
+            const float Lit = 0.3f + 0.7f * EdgeFade;
+            if (bPushed) D = float3(1.0f, 1.0f, 1.0f) * Lit;
+            else if (Truth.Held <= 0.0f) D = float3(0.1f, 0.2f, 1.0f) * Lit;
+            else if (bLand) D = float3(1.0f, 0.1f, 0.1f);
+            else if (bTerrainEdge) D = float3(0.1f, 1.0f, 0.1f) * Lit;
+            else D = float3(1.0f, 0.9f, 0.1f) * Lit;
+        }
+        else if (SurfaceCoverDebug == 2u)
+        {
+            if (Truth.Held <= 0.0f) D = float3(0.4f, 0.4f, 0.4f);
+            else if (TrueDepth <= 0.0f) D = float3(1.0f, 0.1f, 0.1f);
+            else D = lerp(float3(0.6f, 0.85f, 1.0f), float3(0.0f, 0.05f, 0.4f), saturate(TrueDepth / 2000.0f));
+        }
+        else if (SurfaceCoverDebug == 3u)
+        {
+            // (Stage WM3: cyan the lake layer, grey the sea layer; red a fragment of the other water's
+            // place (a lake's where the land's rule has none or another, the sea's where it has one),
+            // magenta a triangle between two lakes' levels, which the discard drops off the debug views.)
+            D = bLakeFragment ? float3(0.0f, 1.0f, 1.0f) : float3(0.5f, 0.5f, 0.5f);
+            if (bOtherLevel) D = bSlanted ? float3(1.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        }
+        else
+        {
+            D = Tint;
+        }
+        OutColor = float4(D, 1.0f);
+        OutMark = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
 #if VOXEL_OCEAN_SURFACE_VELOCITY
     // No motion of its own: the camera's, from the depth.
     OutVelocity = float4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
+    // Stage WM3 (above): another water's fragment draws nothing (shown instead under the debug
+    // views: voxel.Ocean.DebugCover 3 colours it).
+    if (bOtherLevel && SurfaceCoverDebug == 0u) discard;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage W9a: the coverage's depth, before the surface and after it
+// ---------------------------------------------------------------------------------------------
+
+// A triangle over the whole viewport (the view's rect).
+void CoverVS(uint VertexId : SV_VertexID, out float4 OutPosition : SV_POSITION)
+{
+    const float2 UV = float2(float((VertexId << 1u) & 2u), float(VertexId & 2u));
+    OutPosition = float4(UV.x * 2.0f - 1.0f, 1.0f - UV.y * 2.0f, 0.0f, 1.0f);
+}
+
+// A terrain pixel the water should cover: the mesh within the tolerance of the water's level (the
+// sea's, or stage W9b a lake's), the truth saying the ground there is under that level (inside a
+// lake's edge), and the mesh within the tolerance of that ground (a coarse
+// brick standing up through the water at its detail level, or near enough level with it that the two
+// depths would fight). Its depth goes back to the truth's ground along the view (at least
+// VOXEL_OCEAN_SURFACE_COVER_PUSH past the mesh), so the water in front passes the depth test; the
+// mark says so (RestorePS puts the depth back if no water drew over it). Everything else is left.
+// (The bed's colour and depth through the water stay the scene's as copied: SurfaceBehind*.)
+void CoverPS(float4 SvPosition : SV_POSITION, out float4 OutMark : SV_Target0, out float OutDepth : SV_Depth)
+{
+    const int2 Pixel = clamp(int2(SvPosition.xy) - int2(SurfaceViewMin), int2(0, 0), int2(SurfaceViewSize) - 1);
+    const float Depth0 = SurfaceBehindDepth.Load(int3(Pixel, 0));
+    if (Depth0 <= 0.0f || (SurfaceCoverOn & 2u) == 0u) discard;
+    const float3 P0 = VoxelOceanSurfaceRelOf((float2(Pixel) + 0.5f) / float2(SurfaceViewSize), Depth0);
+    const float Distance = max(length(P0), 1.0e-3f);
+    const float Tol = VoxelOceanCoverTolerance(Distance);
+    const float Height = VoxelOceanContactHeightOf(P0, SurfaceContactUp) + SurfaceOrigin.w;
+    // The view's downward cosine there (its radial: from the planet's centre, which lies
+    // SurfaceContactUp.w under the camera along SurfaceContactUp), the ground's footprint.
+    const float3 Dir = P0 / Distance;
+    const float3 Up = normalize(P0 + SurfaceContactUp.xyz * SurfaceContactUp.w);
+    const float MuDown = -dot(Dir, Up);
+    // (Stage W9b2: across the view, as SurfacePS's truth.)
+    const float Footprint = Distance * SurfaceCover.w;
+    // (Stage W9b: about the water's level there, a lake's or the sea's; on a lake, only inside the
+    // edge its weight draws.)
+    if (abs(Height - VoxelOceanCoverLevelAt(P0, Footprint)) > Tol) discard;
+    const FVoxelOceanCoverTruth Truth = VoxelOceanCoverTruthAt(P0, Footprint);
+    if (Truth.Held <= 0.5f || Truth.LandHeight >= Truth.Level || Truth.LakeCap <= 0.0f || abs(Height - Truth.LandHeight) > Tol) discard;
+    // (Stage P1l: far off, past the water by the far tolerance: a push of centimetres is lost in a
+    // float at a planet's distance, and the coarse water may sag that far under its own sphere.)
+    const float FarPush = VoxelOceanFarCoverWeight(Footprint) * SurfaceCoverFar.x * Distance;
+    const float Push = (max(Height - Truth.LandHeight, 0.0f) + max(VOXEL_OCEAN_SURFACE_COVER_PUSH, FarPush)) / max(MuDown, 0.05f);
+    const float4 Clip = mul(float4(Dir * (Distance + Push), 1.0f), SurfaceRelToClip);
+    if (Clip.w <= 0.0f) discard;
+    // (Reverse z: farther is smaller; never nearer than the mesh.)
+    OutDepth = min(saturate(Clip.z / Clip.w), Depth0);
+    OutMark = float4(1.0f, 1.0f, 1.0f, 1.0f);
+}
+
+// After the surface: the depth before the ocean wherever a mark is left (a pushed pixel no water drew
+// over, or one SurfacePS gave back as land), so the scene's depth past the ocean is the terrain's
+// there (SelfLitCS, the translucency, the fog).
+void RestorePS(float4 SvPosition : SV_POSITION, out float OutDepth : SV_Depth)
+{
+    if (SurfaceCoverMark.Load(int3(int2(SvPosition.xy), 0)) < 0.5f) discard;
+    const int2 Pixel = clamp(int2(SvPosition.xy) - int2(SurfaceViewMin), int2(0, 0), int2(SurfaceViewSize) - 1);
+    OutDepth = SurfaceBehindDepth.Load(int3(Pixel, 0));
 }
 
 // ---------------------------------------------------------------------------------------------

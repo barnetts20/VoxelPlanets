@@ -366,7 +366,10 @@ FScreenPassTexture FVoxelUnderwaterViewExtension::Render_RenderThread(
     const FVoxelOceanWaveFrame& Waves = Params.Waves;
     const FVector ViewOrigin = View.ViewMatrices.GetViewOrigin();
     const FVector CameraPlanet = Waves.PlanetToWorld.InverseTransformPositionNoScale(ViewOrigin);
-    const double CameraHeight = CameraPlanet.Size() - Waves.Radius();
+    // Stage WM3: in a lake, its surface: the sphere at its level, calm.
+    const bool bLake = Params.bLake;
+    const double WaterRadius = Waves.Radius() + (bLake ? Params.LakeLevelCm : 0.0);
+    const double CameraHeight = CameraPlanet.Size() - WaterRadius;
 
     // The pixel's ray: the jittered clip space (the depth buffer's) to the view, then the
     // view's rotation back to world axes; a point comes out relative to the camera.
@@ -383,12 +386,12 @@ FScreenPassTexture FVoxelUnderwaterViewExtension::Render_RenderThread(
             NearReach = FMath::Max(NearReach, FVector(H.X, H.Y, H.Z).Size() / H.W);
     }
     // (Stage W6i: the waves' reach for the sea state at the camera, not the stormiest sea's.)
-    if (CameraHeight - Waves.MaxHeightAt(CameraPlanet) - NearReach > FMath::Max(0.0f, Params.Meniscus.W) + VoxelUnderwaterDetail::ViewSlack)
+    if (CameraHeight - (bLake ? 0.0 : Waves.MaxHeightAt(CameraPlanet)) - NearReach > FMath::Max(0.0f, Params.Meniscus.W) + VoxelUnderwaterDetail::ViewSlack)
     {
         return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
     }
     // A camera in an inland basin below sea level (stage O8: not joined to the sea) is in air.
-    if (Waves.Shore.IsValid())
+    if (Waves.Shore.IsValid() && !bLake)
     {
         const FVoxelOceanShore Shore = Waves.Shore->Sample(CameraPlanet);
         if (Shore.HasField() && Shore.Distance < -Params.ShoreMarginCm)
@@ -446,10 +449,10 @@ FScreenPassTexture FVoxelUnderwaterViewExtension::Render_RenderThread(
 
     FVoxelUnderwaterWaveParameters WaveP;
     WaveP.UnderwaterCenter = FVector3f(Waves.PlanetToWorld.GetLocation() - ViewOrigin);
-    WaveP.UnderwaterSphere = FVector2f((float)Waves.Radius(), (float)CameraHeight);
+    WaveP.UnderwaterSphere = FVector2f((float)WaterRadius, (float)CameraHeight);
     FVoxelOceanWaveShaderParams WaveParams;
     Waves.ShaderParams(CameraPlanet, WaveParams);
-    WaveP.UnderwaterWaveAmplitude = WaveParams.Amplitude;
+    WaveP.UnderwaterWaveAmplitude = bLake ? 0.0f : WaveParams.Amplitude;
     WaveP.UnderwaterWave0 = WaveParams.Wave[0];
     WaveP.UnderwaterWave1 = WaveParams.Wave[1];
     WaveP.UnderwaterWave2 = WaveParams.Wave[2];
@@ -458,7 +461,7 @@ FScreenPassTexture FVoxelUnderwaterViewExtension::Render_RenderThread(
     FRHITexture* Displacement = DisplacementRHI.GetReference();
     FRHITexture* Derivatives = DerivativesRHI.GetReference();
     FRHITexture* Charts = ChartsRHI.GetReference();
-    const bool bFFT = WaveParams.IsFFT() && Displacement && Derivatives && Charts;
+    const bool bFFT = !bLake && WaveParams.IsFFT() && Displacement && Derivatives && Charts;
     WaveP.UnderwaterFFT = bFFT ? WaveParams.FFT : FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
     WaveP.UnderwaterRefHigh = WaveParams.RefHigh;
     WaveP.UnderwaterRefLow = WaveParams.RefLow;
@@ -471,13 +474,13 @@ FScreenPassTexture FVoxelUnderwaterViewExtension::Render_RenderThread(
     WaveP.UnderwaterCharts = bFFT ? Charts : GBlackTexture->TextureRHI.GetReference();
     WaveP.UnderwaterDisplacementSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Clamp>::GetRHI();
     WaveP.UnderwaterDerivativesSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Clamp>::GetRHI();
-    const VoxelUnderwaterMap::FLevels Levels = VoxelUnderwaterMap::MakeLevels(CameraPlanet, Waves.Radius(), Waves.PlanetToWorld.GetRotation());
+    const VoxelUnderwaterMap::FLevels Levels = VoxelUnderwaterMap::MakeLevels(CameraPlanet, WaterRadius, Waves.PlanetToWorld.GetRotation());
     // T5d3: the caustics' grids, round the sea point the sun lights the bed under the camera through
     // (the bed's depth from the camera probe's last reading; the camera's foot until there is one).
     const FVector SunPlanet = Waves.PlanetToWorld.GetRotation().UnrotateVector(FVector(Params.SunDirection)).GetSafeNormal();
-    const FVector CausticCentrePlanet = VoxelUnderwaterMap::CausticCentre(CameraPlanet, Waves.Radius(), SunPlanet,
+    const FVector CausticCentrePlanet = VoxelUnderwaterMap::CausticCentre(CameraPlanet, WaterRadius, SunPlanet,
         bHasCameraBed ? CameraBedDepth : 0.0, VoxelUnderwaterDetail::CausticCentreMaxDepth);
-    const VoxelUnderwaterMap::FCausticLevels CausticGrids = VoxelUnderwaterMap::MakeCausticLevels(CameraPlanet, CausticCentrePlanet, Waves.Radius(),
+    const VoxelUnderwaterMap::FCausticLevels CausticGrids = VoxelUnderwaterMap::MakeCausticLevels(CameraPlanet, CausticCentrePlanet, WaterRadius,
         Waves.PlanetToWorld.GetRotation());
     for (int32 Level = 0; Level < VoxelUnderwaterMap::Levels; Level++)
     {
@@ -564,7 +567,7 @@ FScreenPassTexture FVoxelUnderwaterViewExtension::Render_RenderThread(
     if (bFFT)
     {
         const FVector Up = CameraPlanet.GetSafeNormal();
-        const FVector Foot = Waves.PlanetToWorld.GetRotation().RotateVector(Up * Waves.Radius() - CameraPlanet);
+        const FVector Foot = Waves.PlanetToWorld.GetRotation().RotateVector(Up * WaterRadius - CameraPlanet);
         const double T = VoxelUnderwaterDetail::CameraProbeSpacing;
         const double Shift = (0.5 * VoxelUnderwaterMap::Size - 4.0) * T;
         const FVector E1(Levels.E1[0].X, Levels.E1[0].Y, Levels.E1[0].Z);

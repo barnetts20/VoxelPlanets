@@ -101,6 +101,12 @@ float LandRiverWidthScale;
 float LandRiverValleyScale;
 StructuredBuffer<float> LandWater;      // R2: the kept lakes' levels per cell (VoxelLandCarve.ush; the debug views' too)
 uint LandHasWater;                      // 1 when LandWater is the bake's
+StructuredBuffer<uint> LandWaterMap;    // WM1/WM2: the coarse water map per cell (VoxelLandWaterMap.ush)
+StructuredBuffer<float> LandWaterLevel; // its bodies' levels (m)
+uint LandHasWaterMap;                   // 1: the coasts are shaped (VoxelLandCoastShape.ush)
+float4 LandWaterShapeA;                 // beach k, least slope, band (m), cliff band (m)
+float4 LandWaterShapeB;                 // cliff slope, cliff relief (m), F_c (cm), gate (m)
+float4 LandWaterShelf;                  // lake slope, lake cap (m), sea slope, sea cap (m)
 float LandRiverCarve;                   // R2 (VoxelLandCarve.ush): 0 rivers not carved
 float LandRiverDepthScale;
 float LandRiverFloodplainScale;

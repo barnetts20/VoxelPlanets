@@ -14,7 +14,9 @@
 #include "VoxelOceanClipmap.h"
 #include "VoxelOceanLandCacheRHI.h"
 #include "VoxelLandCache.h"
+#include "VoxelLandBake.h"
 #include "VoxelOceanRingDraw.h"
+#include "VoxelOceanDensityParameters.h"
 #include "CoreGlobals.h"
 #include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
@@ -52,49 +54,7 @@ DECLARE_GPU_STAT(VoxelOceanRings);
 
 using namespace RealtimeMesh;
 
-// The density (VoxelDensitySample.ush) and the edits (VoxelEditSample.ush), as the terrain's
-// FVoxelDensityCS takes them, and the shore field's inland-basin cull (stage O8): what a page's
-// vertices and the depth probe sample alike.
-BEGIN_SHADER_PARAMETER_STRUCT(FVoxelOceanDensityParameters, )
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVoxelOctave>, Octaves)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, EditCells)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, EditOpList)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, EditOps)
-    SHADER_PARAMETER(uint32, EditTableMask)
-    SHADER_PARAMETER(uint32, EditCellShift)
-    SHADER_PARAMETER(uint32, EditOpCount)
-    SHADER_PARAMETER(FVector2f, HalfFinest)
-    SHADER_PARAMETER(uint32, ContinentOctaves)
-    SHADER_PARAMETER(uint32, MountainOctaves)
-    SHADER_PARAMETER(uint32, DetailOctaves)
-    SHADER_PARAMETER(FVector2f, InvNormContinent)
-    SHADER_PARAMETER(FVector2f, InvNormMountain)
-    SHADER_PARAMETER(FVector2f, InvNormDetail)
-    SHADER_PARAMETER(FVector2f, PlanetRadius)
-    SHADER_PARAMETER(FVector2f, NoiseAmplitude)
-    SHADER_PARAMETER(FVector2f, ContinentWeight)
-    SHADER_PARAMETER(FVector2f, MountainWeight)
-    SHADER_PARAMETER(FVector2f, MountainStart)
-    SHADER_PARAMETER(FVector2f, MountainBlend)
-    SHADER_PARAMETER(FVector2f, DetailWeight)
-    SHADER_PARAMETER(float, RidgeGain)
-    SHADER_PARAMETER(float, SlopeDamping)
-    SHADER_PARAMETER_STRUCT_INCLUDE(FVoxelLandShaderParameters, Land)
-    SHADER_PARAMETER_TEXTURE(Texture2DArray, ShoreTexture)
-    SHADER_PARAMETER(uint32, ShoreN)
-    SHADER_PARAMETER(float, ShoreReach)
-    SHADER_PARAMETER(float, ShoreMarginM)
-    SHADER_PARAMETER(float, DepthFootprint)
-    SHADER_PARAMETER(FVector2f, SeaRadius)
-    // The land surface cache (stage O9m; VoxelOceanTerrainDepth.ush).
-    SHADER_PARAMETER_TEXTURE(Texture2D, LandCacheHeight)
-    SHADER_PARAMETER_TEXTURE(Texture2D, LandCacheSlope)
-    SHADER_PARAMETER_TEXTURE(Texture2D, LandCacheFields)
-    SHADER_PARAMETER_TEXTURE(Texture2D, LandCacheState)
-    SHADER_PARAMETER(uint32, LandCacheOn)
-    SHADER_PARAMETER(FVector2f, LandCacheSeaRadius)
-    SHADER_PARAMETER(float, LandCacheSeaOffset)
-END_SHADER_PARAMETER_STRUCT()
+// The density and the edits (FVoxelOceanDensityParameters): VoxelOceanDensityParameters.h.
 
 BEGIN_SHADER_PARAMETER_STRUCT(FVoxelOceanWriteParameters, )
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, Jobs)
@@ -491,6 +451,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVoxelOceanRingParameters, )
     SHADER_PARAMETER(uint32, RingFarCells)
     SHADER_PARAMETER(uint32, RingVertices)
     SHADER_PARAMETER(uint32, RingTexWords)
+    SHADER_PARAMETER(uint32, RingLakeLayer)
     SHADER_PARAMETER_ARRAY(FVector4f, RingInfo, [VoxelOceanClipmap::InfoRows])
     SHADER_PARAMETER_ARRAY(FVector4f, RingLevel, [VoxelOceanClipmap::MaxLevels])
     SHADER_PARAMETER_ARRAY(FIntVector4, RingInts, [VoxelOceanClipmap::MaxLevels])
@@ -505,6 +466,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVoxelOceanRingParameters, )
     SHADER_PARAMETER_SAMPLER(SamplerState, RingSampler)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarDirections)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, FarLand)
+    SHADER_PARAMETER(float, RingWaveFade)
 END_SHADER_PARAMETER_STRUCT()
 
 class FVoxelOceanRingCS : public FGlobalShader
@@ -638,6 +600,18 @@ static TAutoConsoleVariable<int32> CVarVoxelOceanClipStagger(
     TEXT("voxel.Ocean.ClipStagger"), 1,
     TEXT("The wave clipmap's coarse levels evaluated every few frames (stage O9k): 0 every level every frame; 1 levels 4 to 7 every second frame and 8 on every fourth (a level that moved, at once)."),
     ECVF_Default);
+
+// Stage W9b2: the rings' culls shown, not applied (VoxelOceanRings.usf; see with voxel.Ocean.DebugCover 4).
+static TAutoConsoleVariable<int32> CVarVoxelOceanDebugRings(
+    TEXT("voxel.Ocean.DebugRings"), 0,
+    TEXT("Stage W9b2: 1: the rings cull nothing by the land or the water's levels, and colour each vertex by what it would have been culled for (red under land, blue a neighbour at another level, green a lake's level, white an invalid clipmap level, grey a sea vertex kept; magenta the far sphere). Shown by voxel.Ocean.DebugCover 4. 0 off."),
+    ECVF_Default);
+
+// Stage WM3: the waves' fade at the shore (VoxelOceanRings.usf, RingWaveFade).
+static TAutoConsoleVariable<float> CVarVoxelOceanShoreWaveFade(
+    TEXT("voxel.Ocean.ShoreWaveFade"), 3.0f,
+    TEXT("Stage WM3: the water's depth (m) over which the rings' wave displacement fades to none at the shoreline, so a crest can't climb over the land (default 3). 0: no fade."),
+    ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<int32> CVarVoxelOceanPageCreates(
     TEXT("voxel.Ocean.PageCreates"), 8,
@@ -826,6 +800,11 @@ namespace VoxelOceanPagesDetail
         Out.RidgeGain = Density.RidgeGain;
         Out.SlopeDamping = Density.SlopeDamping;
         Out.Land = VoxelLandGPU::GetParameters(GraphBuilder, Density);
+        // (Stage WM3: whether GetParameters bound the bake's lake levels: its water field, uploaded.)
+        {
+            const FVoxelLandBake* Bake = Density.LandMode != 0 ? Density.Land.Get() : nullptr;
+            Out.OceanLakeLevels = Bake && Bake->GPU.IsValid() && Bake->GPU->Water.IsValid() && Bake->Water.Num() == Bake->NumCells() ? 1u : 0u;
+        }
         // The shore field, or a stand-in and no cull.
         FRHITexture* ShoreTexture = Shore.IsValid() ? Shore->Texture.GetReference() : nullptr;
         Out.ShoreTexture = ShoreTexture ? ShoreTexture : GBlackArrayTexture->TextureRHI.GetReference();
@@ -1222,11 +1201,16 @@ public:
     {
         FarJob = MoveTemp(InJob);
         bFarJob = true;
+        // (Stage WM3: the same inputs for the surface pass's lakes, kept: FillLand_RenderThread.)
+        Land = FarJob;
+        Land.Lattice.Reset();
     }
 
     virtual void BuildComputePasses(FRDGBuilder& GraphBuilder, const FRealtimeMeshComputeContext& Context) override;
 
     virtual bool PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder, FVoxelOceanRingDrawFrame& Out) override;
+
+    virtual void FillLand_RenderThread(FRDGBuilder& GraphBuilder, FVoxelOceanDensityParameters& Out) override;
 
     std::atomic<uint32> Runs{ 0 };
     std::atomic<uint32> SkippedRuns{ 0 };
@@ -1234,9 +1218,10 @@ public:
 
 private:
     /** Every vertex this frame into the given views (the far sphere's land first when asked);
-     *  TexWords texture coordinate words a vertex. False: a shader is missing (nothing written). */
+     *  TexWords texture coordinate words a vertex; bLakeLayer: the lake layer too, after the sea's
+     *  (stage WM3: the views hold twice VertexCount). False: a shader is missing (nothing written). */
     bool Write(FRDGBuilder& GraphBuilder, FRDGBufferUAVRef Positions, FRDGBufferUAVRef Tangents, FRDGBufferUAVRef TexCoords, FRDGBufferUAVRef Colors,
-        FRDGBufferUAVRef Args, uint32 TexWords);
+        FRDGBufferUAVRef Args, uint32 TexWords, bool bLakeLayer);
     uint32 VertexCount() const { return (uint32)(Slots * VoxelOceanPagesDetail::RingSide(Half) * VoxelOceanPagesDetail::RingSide(Half)) + (uint32)FarDirectionWords.Num(); }
 
     TSharedPtr<FVoxelOceanInputCache, ESPMode::ThreadSafe> InputCache;
@@ -1251,6 +1236,9 @@ private:
     TRefCountPtr<FRDGPooledBuffer> FarLandBuffer;
     FFarJob FarJob;
     bool bFarJob = false;
+    // Stage WM3: the density inputs the far job last brought (no lattice), for the surface pass.
+    FFarJob Land;
+    const FVoxelDensityGPUData* LoggedLand = nullptr;
     // The own pass's buffers (stage W3), the triangles until uploaded, and the frame last written.
     TArray<uint32> OwnIndices;
     TRefCountPtr<FRDGPooledBuffer> OwnPositions;
@@ -1271,12 +1259,12 @@ void FVoxelOceanRingProvider::BuildComputePasses(FRDGBuilder& GraphBuilder, cons
     FRDGBufferUAVRef TexCoords = Context.GetStreamUAV(FRealtimeMeshStreams::TexCoords, PF_R32_UINT);
     FRDGBufferUAVRef Colors = Context.GetStreamUAV(FRealtimeMeshStreams::Color, PF_R32_UINT);
     FRDGBufferUAVRef Args = Context.GetIndirectArgsUAV();
-    if (!Positions || !Tangents || !TexCoords || !Colors || !Args || !Write(GraphBuilder, Positions, Tangents, TexCoords, Colors, Args, 2u * VOP::TexCoordChannels))
+    if (!Positions || !Tangents || !TexCoords || !Colors || !Args || !Write(GraphBuilder, Positions, Tangents, TexCoords, Colors, Args, 2u * VOP::TexCoordChannels, false))
         SkippedRuns.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool FVoxelOceanRingProvider::Write(FRDGBuilder& GraphBuilder, FRDGBufferUAVRef Positions, FRDGBufferUAVRef Tangents, FRDGBufferUAVRef TexCoords,
-    FRDGBufferUAVRef Colors, FRDGBufferUAVRef Args, uint32 TexWords)
+    FRDGBufferUAVRef Colors, FRDGBufferUAVRef Args, uint32 TexWords, bool bLakeLayer)
 {
     FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
     const bool bShaders = ShaderMap && ShaderMap->GetShader(&FVoxelOceanRingCS::GetStaticType(), 0).IsValid()
@@ -1298,7 +1286,8 @@ bool FVoxelOceanRingProvider::Write(FRDGBuilder& GraphBuilder, FRDGBufferUAVRef 
     FRDGBufferRef FarLand = FarLandBuffer.IsValid() ? GraphBuilder.RegisterExternalBuffer(FarLandBuffer) : nullptr;
     if (!FarLand)
     {
-        FarLand = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(float), FMath::Max(FarCount, 1u)), TEXT("Voxel.OceanFarLand"));
+        // (Stage WM3: two floats a vertex, its land's depth and its water's level: FarDepthCS.)
+        FarLand = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(float), 2u * FMath::Max(FarCount, 1u)), TEXT("Voxel.OceanFarLand"));
         AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FarLand), 0u);
         FarLandBuffer = GraphBuilder.ConvertToExternalBuffer(FarLand);
     }
@@ -1337,6 +1326,7 @@ bool FVoxelOceanRingProvider::Write(FRDGBuilder& GraphBuilder, FRDGBufferUAVRef 
     P->RingFarCells = (uint32)FarCells;
     P->RingVertices = bReady ? Vertices : 0u;
     P->RingTexWords = TexWords;
+    P->RingLakeLayer = bLakeLayer ? 1u : 0u;
     for (int32 i = 0; i < VoxelOceanClipmap::InfoRows; i++) P->RingInfo[i] = bLevels ? D.ClipRows[i] : FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
     for (int32 i = 0; i < VoxelOceanClipmap::MaxLevels; i++)
     {
@@ -1361,10 +1351,30 @@ bool FVoxelOceanRingProvider::Write(FRDGBuilder& GraphBuilder, FRDGBufferUAVRef 
     P->RingSampler = TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap, AM_Clamp>::GetRHI();
     P->FarDirections = GraphBuilder.CreateSRV(FarDirections);
     P->FarLand = GraphBuilder.CreateSRV(FarLand);
-    FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("VoxelOceanRings %u vertices", bReady ? Vertices : 0u), TShaderMapRef<FVoxelOceanRingCS>(ShaderMap), P,
-        FIntVector((int32)FMath::Max(FMath::DivideAndRoundUp(bReady ? Vertices : 1u, 64u), 1u), 1, 1));
+    P->RingWaveFade = FMath::Max(CVarVoxelOceanShoreWaveFade.GetValueOnRenderThread(), 0.0f) * 100.0f;
+    // (Stage WM3: the lake layer's vertices after the sea layer's.)
+    const uint32 Threads = bReady ? Vertices * (bLakeLayer ? 2u : 1u) : 0u;
+    FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("VoxelOceanRings %u vertices", Threads), TShaderMapRef<FVoxelOceanRingCS>(ShaderMap), P,
+        FIntVector((int32)FMath::Max(FMath::DivideAndRoundUp(FMath::Max(Threads, 1u), 64u), 1u), 1, 1));
     if (bLevels) DrawnRuns.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+void FVoxelOceanRingProvider::FillLand_RenderThread(FRDGBuilder& GraphBuilder, FVoxelOceanDensityParameters& Out)
+{
+    check(IsInRenderingThread());
+    check(Land.Density.IsValid() && Land.Edits.IsValid());
+    VOP::FillDensity(GraphBuilder, *InputCache, Land.Density, Land.Edits, Land.HalfFinest, Land.Shore, Land.ShoreMarginCm, Land.DepthFootprintCm,
+        Land.SeaRadiusCm, Land.LandCache, Out);
+    // (Once per density: which of the debug views' lake rules the surface's lakes follow.)
+    if (LoggedLand != Land.Density.Get())
+    {
+        LoggedLand = Land.Density.Get();
+        UE_LOG(LogVoxelPlanets, Log, TEXT("[VoxelOcean] The surface's lakes: %s (LandHasWater %u, lake levels bound %u, water map %u)."),
+            Out.Land.LandHasWater != 0u ? TEXT("the carved lakes (VoxelLandLakeAt)") : Out.OceanLakeLevels != 0u ? TEXT("the bake's lake level per cell")
+            : Out.Land.LandHasWaterMap != 0u ? TEXT("the coarse water map") : TEXT("none"),
+            Out.Land.LandHasWater, Out.OceanLakeLevels, Out.Land.LandHasWaterMap);
+    }
 }
 
 bool FVoxelOceanRingProvider::PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder, FVoxelOceanRingDrawFrame& Out)
@@ -1372,10 +1382,14 @@ bool FVoxelOceanRingProvider::PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder
     TRACE_CPUPROFILER_EVENT_SCOPE(FVoxelOceanRingProvider::PrepareDraw_RenderThread);
     check(IsInRenderingThread());
     const FVoxelOceanDisplaceState& D = *Displace;
-    // Nothing until the frame's numbers have come (UpdateRings), and only with triangles to draw.
-    if (!D.bRingsFar || IndexCount == 0) return false;
-    const uint32 Vertices = VertexCount();
-    constexpr uint32 TexWords = 6;
+    // Nothing until the frame's numbers have come (UpdateRings), and only with triangles to draw;
+    // (stage WM3) nor before the density's inputs have (the surface pass's lakes read them).
+    if (!D.bRingsFar || IndexCount == 0 || !Land.Density.IsValid() || !Land.Edits.IsValid()) return false;
+    // (Stage WM3: two layers, the sea's and the lakes', each VertexCount vertices and IndexCount
+    // indices: VoxelOceanRings.usf; a seventh word, the vertex's water level, VOXEL_OCEAN_RING_OWN_WORDS,
+    // read by the surface pass.)
+    const uint32 Vertices = 2u * VertexCount();
+    constexpr uint32 TexWords = 7;
 
     // The buffers, kept between frames (any graph registers them).
     auto Keep = [&GraphBuilder](TRefCountPtr<FRDGPooledBuffer>& Pooled, const FRDGBufferDesc& Desc, const TCHAR* Name)
@@ -1394,6 +1408,10 @@ bool FVoxelOceanRingProvider::PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder
     if (!Indices)
     {
         if (OwnIndices.Num() != (int32)IndexCount) return false;
+        // (The lake layer's triangles: the same, on its vertices.)
+        const uint32 LayerVertices = VertexCount();
+        OwnIndices.Reserve(2 * (int32)IndexCount);
+        for (uint32 i = 0; i < IndexCount; i++) OwnIndices.Add(OwnIndices[(int32)i] + LayerVertices);
         Indices = VoxelGPUCommon::UploadStructuredBuffer<uint32>(GraphBuilder, TEXT("Voxel.OceanRingIndices"), OwnIndices);
         OwnIndexBuffer = GraphBuilder.ConvertToExternalBuffer(Indices);
         OwnIndices.Empty();
@@ -1403,7 +1421,7 @@ bool FVoxelOceanRingProvider::PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder
     if (!bOwnWritten || OwnWrittenFrame != GFrameCounterRenderThread)
     {
         if (!Write(GraphBuilder, GraphBuilder.CreateUAV(Positions, PF_R32_FLOAT), GraphBuilder.CreateUAV(Tangents, PF_R32_UINT),
-            GraphBuilder.CreateUAV(TexCoords, PF_R32_UINT), GraphBuilder.CreateUAV(Colors, PF_R32_UINT), GraphBuilder.CreateUAV(Args, PF_R32_UINT), TexWords))
+            GraphBuilder.CreateUAV(TexCoords, PF_R32_UINT), GraphBuilder.CreateUAV(Colors, PF_R32_UINT), GraphBuilder.CreateUAV(Args, PF_R32_UINT), TexWords, true))
         {
             SkippedRuns.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -1417,7 +1435,8 @@ bool FVoxelOceanRingProvider::PrepareDraw_RenderThread(FRDGBuilder& GraphBuilder
     Out.Colors = GraphBuilder.CreateSRV(Colors, PF_R32_UINT);
     Out.Indices = GraphBuilder.CreateSRV(Indices);
     Out.TexWords = TexWords;
-    Out.Triangles = IndexCount / 3;
+    Out.Triangles = 2u * (IndexCount / 3);
+    Out.LakeFirstTriangle = IndexCount / 3;
     Out.Origin = D.RingOrigin;
     Out.SeaRadius = (double)D.RingFrame2.W;
     Out.PlanetToWorld = D.Frame.PlanetToWorld;
@@ -2116,7 +2135,8 @@ void FVoxelOceanPages::UpdateClipmap(const FVector& CameraPlanet, const FVoxelOc
                 VoxelOceanGPUTime::FScope OceanGPUTime(GraphBuilder, VoxelOceanGPUTime::Clipmap);
                 // The textures kept between frames (made again for another size: then written whole).
                 const bool bNew = !State->Static.IsValid() || !State->DisplacementWork.IsValid() || !State->NormalWork.IsValid() || !State->WhitecapWork.IsValid()
-                    || !State->StrainWork.IsValid() || !State->Strain0Work.IsValid() || !State->Strain1Work.IsValid() || !State->FoamHistory.IsValid() || State->Size != Size || State->Slots != Job->Slots;
+                    || !State->StrainWork.IsValid() || !State->Strain0Work.IsValid() || !State->Strain1Work.IsValid() || !State->FoamHistory.IsValid() || State->Size != Size || State->Slots != Job->Slots
+                    || (int32)State->Static->GetDesc().ArraySize != VoxelOceanClipmap::StaticSlices * Job->Slots;
                 const bool bHistory = Job->FoamDecay > 0.0;
                 FRDGTextureRef StaticTex;
                 FRDGTextureRef DispWork;
@@ -2129,7 +2149,7 @@ void FVoxelOceanPages::UpdateClipmap(const FVector& CameraPlanet, const FVoxelOc
                 if (bNew)
                 {
                     StaticTex = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2DArray(FIntPoint(Size, Size), PF_A32B32G32R32F, FClearValueBinding::Black,
-                        TexCreate_ShaderResource | TexCreate_UAV, 4 * Job->Slots), TEXT("Voxel.OceanClipStatic"));
+                        TexCreate_ShaderResource | TexCreate_UAV, VoxelOceanClipmap::StaticSlices * Job->Slots), TEXT("Voxel.OceanClipStatic"));
                     DispWork = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2DArray(FIntPoint(Size, Size), PF_A32B32G32R32F, FClearValueBinding::Black,
                         TexCreate_ShaderResource | TexCreate_UAV, Job->Slots), TEXT("Voxel.OceanClipDisplacementWork"));
                     NormalWork = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2DArray(FIntPoint(Size, Size), PF_FloatRGBA, FClearValueBinding::Black,
@@ -2765,7 +2785,9 @@ void FVoxelOceanPages::UpdateRings(const FVector& CameraPlanet, const FVector4f&
     // The camera as a float and the rest: the far sphere's points from it stay precise.
     const FVector3f High(CameraPlanet);
     const FVector Low = CameraPlanet - FVector(High);
-    const FVector4f Frame0(FVector3f(CamToOrigin), bLevelColor ? 1.0f : 0.0f);
+    // (Stage W9b2: 2 the rings' debug colours, voxel.Ocean.DebugRings.)
+    const bool bDebugRings = CVarVoxelOceanDebugRings.GetValueOnGameThread() > 0;
+    const FVector4f Frame0(FVector3f(CamToOrigin), bDebugRings ? 2.0f : (bLevelColor ? 1.0f : 0.0f));
     const FVector4f Frame1(High, FMath::Max(Cull.W, 0.0f));
     const FVector4f Frame2(FVector3f(Low), (float)Radius);
     // The far sphere's cell for its own cull.

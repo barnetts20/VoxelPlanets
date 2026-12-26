@@ -152,6 +152,13 @@ namespace VoxelLandSolve
         std::atomic<int32> Status{ 0 };
         /** 0..1, for the planet's progress. */
         std::atomic<float> Progress{ 0.0f };
+        /** Stage P1m (D-310): the share of FSettings' per-frame work (StepCellsPerFrame,
+         *  IterationCellsPerFrame) the next Tick records: a background build's budget scale
+         *  (VoxelBuildBudget). Set before Tick; 1 for a foreground build. */
+        std::atomic<float> WorkScale{ 1.0f };
+        /** Render thread, after Tick: whether that Tick recorded work sized by WorkScale (solve
+         *  steps or loop iterations): only such a frame says what the scale costs. */
+        bool DidScaledWork() const;
         /** Written on the render thread before Status becomes 1. */
         FResult Result;
 
